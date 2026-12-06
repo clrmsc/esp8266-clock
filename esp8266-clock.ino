@@ -99,6 +99,9 @@ struct Config {
   uint8_t brDay      = 4;    // 0..15
   uint8_t brNight    = 0;
   bool    nightOn    = true;
+  uint8_t nightMode  = 1;    // 0 — по часам, 1 — по восходу и закату
+  bool    icons      = true; // иконка погоды рядом с температурой
+  uint8_t anim       = 1;    // анимация смены цифр: 0 нет, 1 вверх, 2 вниз, 3 рассыпание
   uint8_t nightFrom  = 22;
   uint8_t nightTo    = 7;
   bool    flipX      = false;
@@ -123,6 +126,10 @@ ESP8266WebServer server(80);
 float   tempC = 0;
 bool    tempValid = false;
 time_t  tempTime = 0;
+int     weatherCode = -1;
+bool    isDay = true;
+int     sunriseMin = -1, sunsetMin = -1;   // минуты от полуночи, местное время города
+uint8_t cur[WIDTH];                        // что сейчас на матрице (до отражений)
 uint32_t lastWeatherTry = 0;
 bool    weatherDue = true;
 String  lastMsg;
@@ -159,6 +166,9 @@ void loadConfig() {
     if      (k == "tz")        strlcpy(cfg.tz, v.c_str(), sizeof(cfg.tz));
     else if (k == "tzName")    strlcpy(cfg.tzName, v.c_str(), sizeof(cfg.tzName));
     else if (k == "nightOn")   cfg.nightOn = v.toInt();
+    else if (k == "nightMode") cfg.nightMode = constrain(v.toInt(), 0, 1);
+    else if (k == "icons")     cfg.icons = v.toInt();
+    else if (k == "anim")      cfg.anim = constrain(v.toInt(), 0, 3);
     else if (k == "font")      cfg.font = constrain(v.toInt(), 0, FONT_COUNT - 1);
     else if (k == "city")      strlcpy(cfg.city, v.c_str(), sizeof(cfg.city));
     else if (k == "place")     strlcpy(cfg.place, v.c_str(), sizeof(cfg.place));
@@ -178,13 +188,27 @@ void loadConfig() {
 void saveConfig() {
   File f = LittleFS.open(CFG_FILE, "w");
   if (!f) { Serial.println(F("[clock] config save failed")); return; }
-  f.printf("tzName=%s\nnightOn=%d\n", cfg.tzName, cfg.nightOn);
+  f.printf("tzName=%s\nnightOn=%d\nnightMode=%u\nicons=%d\nanim=%u\n", cfg.tzName, cfg.nightOn, cfg.nightMode,
+           cfg.icons, cfg.anim);
   f.printf("tz=%s\nfont=%u\ncity=%s\nplace=%s\nlat=%.5f\nlon=%.5f\nshowTemp=%d\n"
            "brDay=%u\nbrNight=%u\nnightFrom=%u\nnightTo=%u\nflipX=%d\nflipY=%d\n",
            cfg.tz, cfg.font, cfg.city, cfg.place, cfg.lat, cfg.lon, cfg.showTemp,
            cfg.brDay, cfg.brNight, cfg.nightFrom, cfg.nightTo, cfg.flipX, cfg.flipY);
   f.close();
 }
+
+// иконки погоды 8x8 в формате XBM (бит 0 — левый пиксель строки)
+enum Icon { IC_SUN, IC_MOON, IC_PART, IC_CLOUD, IC_FOG, IC_RAIN, IC_SNOW, IC_STORM };
+const uint8_t ICONS[][8] PROGMEM = {
+  {0x08, 0x22, 0x1C, 0x5D, 0x1C, 0x22, 0x08, 0x00},  // SUN
+  {0x3C, 0x0E, 0x07, 0x07, 0x07, 0x0E, 0x3C, 0x00},  // MOON
+  {0x05, 0x1A, 0x3D, 0x7E, 0xFF, 0xFF, 0x7E, 0x00},  // PART
+  {0x00, 0x18, 0x3C, 0x7E, 0xFF, 0xFF, 0x7E, 0x00},  // CLOUD
+  {0x00, 0x7F, 0x00, 0xFE, 0x00, 0x7F, 0x00, 0xFE},  // FOG
+  {0x18, 0x3C, 0x7E, 0xFF, 0x00, 0xAA, 0x55, 0x00},  // RAIN
+  {0x18, 0x3C, 0x7E, 0xFF, 0x00, 0x11, 0x44, 0x11},  // SNOW
+  {0x18, 0x3C, 0x7E, 0xFF, 0x18, 0x0C, 0x18, 0x04},  // STORM
+};
 
 // ================= вывод на матрицу =================
 uint8_t rev8(uint8_t b) {
@@ -194,16 +218,26 @@ uint8_t rev8(uint8_t b) {
   return b;
 }
 
-// показать на матрице окно буфера, начиная со столбца off
-void pushWindow(int off) {
-  const uint8_t* buf = fb.getBufferPtr();
+// вывести 32 столбца на матрицу (бит 0 — верхняя строка)
+void outCols(const uint8_t* cols) {
   for (int x = 0; x < WIDTH; x++) {
-    int i = off + x;
-    uint8_t v = (i >= 0 && i < FB_W) ? buf[i] : 0;
+    uint8_t v = cols[x];
     if (cfg.flipY) v = rev8(v);
     mx.setColumn(cfg.flipX ? x : WIDTH - 1 - x, v);   // у MD_MAX72XX столбец 0 — справа
   }
   mx.update();
+  memcpy(cur, cols, WIDTH);
+}
+
+// показать на матрице окно буфера U8g2, начиная со столбца off
+void pushWindow(int off) {
+  const uint8_t* buf = fb.getBufferPtr();
+  uint8_t cols[WIDTH];
+  for (int x = 0; x < WIDTH; x++) {
+    int i = off + x;
+    cols[x] = (i >= 0 && i < FB_W) ? buf[i] : 0;
+  }
+  outCols(cols);
 }
 
 int baselineY() {
@@ -212,14 +246,76 @@ int baselineY() {
   return (8 - asc) / 2 + asc;     // цифры по центру по вертикали
 }
 
-void showCentered(const String& s) {
+int textX(const String& s) {
+  int x = (WIDTH - (int)fb.getUTF8Width(s.c_str())) / 2;
+  return x < 0 ? 0 : x;
+}
+
+// нарисовать строку по центру; если icon >= 0 — иконка 8x8 слева от текста
+void renderText(const String& s, int icon, uint8_t* dst) {
   fb.clearBuffer();
   fb.setFont(FONTS[cfg.font].font);
-  int w = fb.getUTF8Width(s.c_str());
-  int x = (WIDTH - w) / 2;
-  if (x < 0) x = 0;
-  fb.drawUTF8(x, baselineY(), s.c_str());
-  pushWindow(0);
+  if (icon >= 0) {
+    uint8_t bits[8];
+    memcpy_P(bits, ICONS[icon], 8);
+    int w = 9 + fb.getUTF8Width(s.c_str());
+    int x = (WIDTH - w) / 2;
+    if (x < 0) x = 0;
+    fb.drawXBM(x, 0, 8, 8, bits);
+    fb.drawUTF8(x + 9, baselineY(), s.c_str());
+  } else {
+    fb.drawUTF8(textX(s), baselineY(), s.c_str());
+  }
+  memcpy(dst, fb.getBufferPtr(), WIDTH);
+}
+
+void showCentered(const String& s) {
+  uint8_t cols[WIDTH];
+  renderText(s, -1, cols);
+  outCols(cols);
+}
+
+// столбцы, где поменялись символы (для "12:34" -> "12:35" — только последняя цифра)
+void changedMask(const String& a, const String& b, bool* mask) {
+  bool sameShape = a.length() == b.length() && a.length() > 0;
+  for (size_t i = 0; sameShape && i < a.length(); i++) if ((uint8_t)a[i] > 127 || (uint8_t)b[i] > 127) sameShape = false;
+  for (int x = 0; x < WIDTH; x++) mask[x] = !sameShape;
+  if (!sameShape) return;
+  fb.setFont(FONTS[cfg.font].font);
+  int xa = textX(a), xb = textX(b);
+  for (size_t i = 0; i < b.length(); i++) {
+    if (a[i] == b[i]) continue;
+    int a0 = xa + fb.getUTF8Width(a.substring(0, i).c_str()), a1 = xa + fb.getUTF8Width(a.substring(0, i + 1).c_str());
+    int b0 = xb + fb.getUTF8Width(b.substring(0, i).c_str()), b1 = xb + fb.getUTF8Width(b.substring(0, i + 1).c_str());
+    for (int x = min(a0, b0); x < max(a1, b1) && x < WIDTH; x++) if (x >= 0) mask[x] = true;
+  }
+}
+
+// плавно сменить картинку на матрице: только в столбцах mask, видом cfg.anim
+void animateTo(const uint8_t* nxt, const bool* mask) {
+  if (cfg.anim == 0) { outCols(nxt); return; }
+  uint8_t from[WIDTH], frame[WIDTH];
+  memcpy(from, cur, WIDTH);
+  const int steps = cfg.anim == 3 ? 10 : 8;
+  for (int k = 1; k < steps; k++) {
+    for (int x = 0; x < WIDTH; x++) {
+      if (!mask[x]) { frame[x] = nxt[x]; continue; }
+      if (cfg.anim == 1)      frame[x] = (from[x] >> k) | (nxt[x] << (8 - k));   // уезжает вверх
+      else if (cfg.anim == 2) frame[x] = (from[x] << k) | (nxt[x] >> (8 - k));   // уезжает вниз
+      else {                                                                       // рассыпание
+        uint8_t v = 0;
+        for (int y = 0; y < 8; y++) {
+          uint32_t h = (uint32_t)(x * 8 + y) * 2654435761u;
+          bool takeNew = (int)((h >> 24) % steps) < k;
+          v |= ((takeNew ? nxt[x] : from[x]) >> y & 1) << y;
+        }
+        frame[x] = v;
+      }
+    }
+    outCols(frame);
+    delay(cfg.anim == 3 ? 30 : 40);
+  }
+  outCols(nxt);
 }
 
 void startScroll(const String& s) {
@@ -351,27 +447,59 @@ bool geocode(const char* city) {
   return true;
 }
 
+// "sunrise":["2026-12-06T08:52"] -> 532 (минуты от полуночи)
+int isoMinutes(const String& body, const char* key) {
+  int i = body.indexOf(String('"') + key + "\":[\"");
+  if (i < 0) return -1;
+  int tpos = body.indexOf('T', i + strlen(key) + 4);
+  if (tpos < 0 || tpos + 5 >= (int)body.length()) return -1;
+  return body.substring(tpos + 1, tpos + 3).toInt() * 60 + body.substring(tpos + 4, tpos + 6).toInt();
+}
+
+// код погоды WMO -> иконка
+int weatherIcon() {
+  int c = weatherCode;
+  if (c < 0) return -1;
+  if (c == 0) return isDay ? IC_SUN : IC_MOON;
+  if (c <= 2) return isDay ? IC_PART : IC_CLOUD;
+  if (c == 3) return IC_CLOUD;
+  if (c == 45 || c == 48) return IC_FOG;
+  if ((c >= 71 && c <= 77) || c == 85 || c == 86) return IC_SNOW;
+  if (c >= 95) return IC_STORM;
+  return IC_RAIN;   // морось 51–57, дождь 61–67, ливни 80–82
+}
+
 bool fetchWeather() {
   char url[160];
   snprintf(url, sizeof(url),
-           "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m",
+           "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+           "&current=temperature_2m,weather_code,is_day&daily=sunrise,sunset&timezone=auto&forecast_days=1",
            cfg.lat, cfg.lon);
   String body = httpsGet(url);
   int c = body.indexOf("\"current\":{");
-  float t;
+  float t, code, day;
   if (c < 0 || !jsonNum(body, "temperature_2m", c, t)) return false;
   tempC = t;
   tempValid = true;
   tempTime = time(nullptr);
-  Serial.printf("[clock] temp %.1f C\n", t);
+  weatherCode = jsonNum(body, "weather_code", c, code) ? (int)code : -1;
+  isDay = jsonNum(body, "is_day", c, day) ? day > 0.5f : true;
+  sunriseMin = isoMinutes(body, "sunrise");
+  sunsetMin = isoMinutes(body, "sunset");
+  Serial.printf("[clock] temp %.1f C code=%d day=%d sun %d..%d\n", t, weatherCode, isDay, sunriseMin, sunsetMin);
   return true;
 }
 
-String tempText() {
+String tempText(bool withC = true) {
   int t = (int)lroundf(tempC);
   char b[16];
-  if (t > 0) snprintf(b, sizeof(b), "+%d°C", t);
-  else       snprintf(b, sizeof(b), "%d°C", t);
+  snprintf(b, sizeof(b), t > 0 ? "+%d°%s" : "%d°%s", t, withC ? "C" : "");
+  return b;
+}
+
+String hhmm(int m) {
+  char b[8];
+  snprintf(b, sizeof(b), "%02d:%02d", m / 60, m % 60);
   return b;
 }
 
@@ -460,20 +588,30 @@ void handleRoot() {
   for (uint8_t i = 0; i < FONT_COUNT; i++) {
     h += "<option value=" + String(i) + (i == cfg.font ? " selected>" : ">") + esc(FONTS[i].name) + "</option>";
   }
-  h += F("</select></label><span class=s>Только шрифты высотой до 8 пикселей. Применяется сразу после сохранения.</span></fieldset>");
+  h += F("</select></label><span class=s>Только шрифты высотой до 8 пикселей. Применяется сразу после сохранения.</span>");
+  h += F("<label>Смена цифр<br><select name=anim>");
+  const char* ANIMS[] = {"без анимации", "уезжают вверх", "уезжают вниз", "рассыпаются"};
+  for (uint8_t i = 0; i < 4; i++) h += "<option value=" + String(i) + (i == cfg.anim ? " selected>" : ">") + ANIMS[i] + "</option>";
+  h += F("</select></label></fieldset>");
 
   h += F("<fieldset><legend>Город</legend>");
   h += "<label><input type=text name=city value=\"" + esc(cfg.city) + "\"></label>";
   h += "<span class=s>Найден: " + esc(cfg.place) + "<br>Часовой пояс: " + esc(cfg.tzName) + " (" + esc(cfg.tz) +
        ")<br>По городу определяются температура и часовой пояс. Если нашёлся не тот город, уточни: «Киров, Кировская».</span>";
   h += String("<label><input type=checkbox name=showTemp value=1") + (cfg.showTemp ? " checked" : "") +
-       "> показывать уличную температуру (на 15–19 и 45–49 секундах)</label></fieldset>";
+       "> показывать уличную температуру (на 15–19 и 45–49 секундах)</label>";
+  h += String("<label><input type=checkbox name=icons value=1") + (cfg.icons ? " checked" : "") +
+       "> с иконкой погоды</label></fieldset>";
 
   h += F("<fieldset><legend>Яркость</legend>");
   h += rangeInput("brDay", "Днём", cfg.brDay);
   h += String("<label><input type=checkbox name=nightOn value=1") + (cfg.nightOn ? " checked" : "") + "> отдельная ночная яркость</label>";
   h += rangeInput("brNight", "Ночью", cfg.brNight);
-  h += "<label>Ночь с " + numInput("nightFrom", cfg.nightFrom, 0, 23) + " до " + numInput("nightTo", cfg.nightTo, 0, 23) + " ч</label>";
+  h += String("<label><input type=radio name=nightMode value=1") + (cfg.nightMode == 1 ? " checked" : "") +
+       "> ночь — от заката до восхода" +
+       (sunriseMin >= 0 ? " (сегодня восход " + hhmm(sunriseMin) + ", закат " + hhmm(sunsetMin) + ")" : String("")) + "</label>";
+  h += String("<label><input type=radio name=nightMode value=0") + (cfg.nightMode == 0 ? " checked" : "") + "> ночь по часам: с " +
+       numInput("nightFrom", cfg.nightFrom, 0, 23) + " до " + numInput("nightTo", cfg.nightTo, 0, 23) + " ч</label>";
   h += F("<span class=s>Пока двигаешь ползунок, часы показывают эту яркость. Сохранить — кнопкой внизу.</span></fieldset>");
 
   h += F("<fieldset><legend>Прочее</legend>");
@@ -498,6 +636,9 @@ void handleSave() {
   cfg.nightTo = constrain(server.arg("nightTo").toInt(), 0, 23);
 
   cfg.nightOn = server.hasArg("nightOn");
+  cfg.nightMode = server.arg("nightMode") == "0" ? 0 : 1;
+  cfg.icons = server.hasArg("icons");
+  cfg.anim = constrain(server.arg("anim").toInt(), 0, 3);
   previewUntil = 0;
 
   String city = server.arg("city");
@@ -604,7 +745,8 @@ void loop() {
   }
 
   // погода: раз в 10 минут, при ошибке — повтор через минуту; не во время бегущей строки
-  if (mode != M_SCROLL && cfg.showTemp && WiFi.status() == WL_CONNECTED &&
+  bool needWeather = cfg.showTemp || (cfg.nightOn && cfg.nightMode == 1);
+  if (mode != M_SCROLL && needWeather && WiFi.status() == WL_CONNECTED &&
       (weatherDue || millis() - lastWeatherTry > (tempValid ? WEATHER_PERIOD : 60000UL))) {
     lastWeatherTry = millis();
     weatherDue = false;
@@ -625,8 +767,14 @@ void loop() {
     }
   }
 
-  bool night = (cfg.nightFrom > cfg.nightTo) ? (t.tm_hour >= cfg.nightFrom || t.tm_hour < cfg.nightTo)
-                                             : (t.tm_hour >= cfg.nightFrom && t.tm_hour < cfg.nightTo);
+  bool night;
+  if (cfg.nightMode == 1 && sunriseMin >= 0 && sunsetMin >= 0) {
+    int nowMin = t.tm_hour * 60 + t.tm_min;
+    night = nowMin < sunriseMin || nowMin >= sunsetMin;
+  } else {
+    night = (cfg.nightFrom > cfg.nightTo) ? (t.tm_hour >= cfg.nightFrom || t.tm_hour < cfg.nightTo)
+                                          : (t.tm_hour >= cfg.nightFrom && t.tm_hour < cfg.nightTo);
+  }
   if (previewUntil && (int32_t)(millis() - previewUntil) < 0) setIntensity(previewBright);
   else setIntensity(cfg.nightOn && night ? cfg.brNight : cfg.brDay);
 
@@ -650,10 +798,13 @@ void loop() {
   }
 
   String want;
+  int icon = -1;
   bool tempSlot = (t.tm_sec >= 15 && t.tm_sec < 20) || (t.tm_sec >= 45 && t.tm_sec < 50);
   if (cfg.showTemp && tempValid && tempSlot) {
     mode = M_TEMP;
-    want = tempText();
+    icon = cfg.icons ? weatherIcon() : -1;
+    want = tempText(icon < 0);
+    if (icon >= 0) want = "\x01" + want;   // метка, чтобы смена иконки тоже перерисовывала
   } else {
     mode = M_TIME;
     char b[8];
@@ -661,8 +812,17 @@ void loop() {
     want = b;
   }
   if (forceRedraw || want != shown) {
+    String text = icon >= 0 ? want.substring(1) : want;
+    uint8_t nxt[WIDTH];
+    renderText(text, icon, nxt);
+    if (forceRedraw) {
+      outCols(nxt);                     // после смены настроек — сразу, без анимации
+    } else {
+      bool mask[WIDTH];
+      changedMask(shown, want, mask);
+      animateTo(nxt, mask);
+    }
     forceRedraw = false;
     shown = want;
-    showCentered(want);
   }
 }
