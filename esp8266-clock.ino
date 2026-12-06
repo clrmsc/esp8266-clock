@@ -143,7 +143,7 @@ int     previewBright = -1;     // предпросмотр яркости со 
 uint32_t previewUntil = 0;
 String  otaStatus;              // пусто — ещё не проверялось
 bool    otaRequested = false;
-bool    otaBootCheckDone = false;
+const char* OTA_FILE = "/ota.txt";   // просьба проверить обновление сразу после перезагрузки
 int     otaLastDay = -1;
 uint32_t otaRetryAt = 0;          // millis() следующей попытки после сбоя, 0 — не нужна
 uint8_t otaRetries = 0;
@@ -585,6 +585,18 @@ void otaScheduleRetry() {
   otaStatus += T(", повтор через 30 минут", ", retrying in 30 minutes");
 }
 
+// Проверка и загрузка обновления идут сразу после старта, до веб-сервера и mDNS:
+// HTTPS-загрузке нужно ~25 КБ ОЗУ одним куском, а после часов работы память дробится.
+// Поэтому плановая проверка, повтор и кнопка не проверяют сами, а перезагружают часы с пометкой в файле.
+void otaRebootForCheck(bool manual, uint8_t retries) {
+  File f = LittleFS.open(OTA_FILE, "w");
+  if (f) { f.printf("%d %u\n", manual, retries); f.close(); }
+  Serial.printf("[clock] reboot for update check (manual=%d, retry=%u)\n", manual, retries);
+  showCentered("UPD");
+  delay(300);
+  ESP.restart();
+}
+
 void checkUpdate(bool manual) {
   otaRetryAt = 0;
   String base = String("https://github.com/") + GH_REPO + "/releases/latest/download/";
@@ -603,7 +615,6 @@ void checkUpdate(bool manual) {
   }
   Serial.printf("[clock] OTA %s -> %s\n", FW_VERSION, latest.c_str());
   showCentered("UPD");
-  server.stop();                           // освобождаем память под TLS-загрузку
   WiFiClientSecure client;
   client.setInsecure();
   ESPhttpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
@@ -614,7 +625,6 @@ void checkUpdate(bool manual) {
   otaStatus = String(T("ошибка обновления до ", "update to ")) + latest + T(": ", " failed: ") + ESPhttpUpdate.getLastErrorString();
   Serial.printf("[clock] OTA failed (%d): %s\n", (int)r, ESPhttpUpdate.getLastErrorString().c_str());
   otaScheduleRetry();
-  server.begin();
   forceRedraw = true;
 }
 
@@ -798,8 +808,8 @@ void handleBright() {
 
 void handleOta() {
   otaRequested = true;
-  lastMsg = T("Проверяю обновления. Если есть новая версия, на часах пойдут проценты, потом они перезагрузятся (около минуты).",
-              "Checking for updates. If there's a new version, the clock shows progress and then restarts (about a minute).");
+  lastMsg = T("Часы перезагрузятся и проверят обновления. Если есть новая версия, пойдут проценты. Обнови страницу через минуту.",
+              "The clock restarts and checks for updates. If there's a new version, it shows progress. Reload this page in a minute.");
   server.sendHeader("Location", "/");
   server.send(303);
 }
@@ -842,6 +852,17 @@ void setup() {
   WiFi.setAutoReconnect(true);
   configTime(cfg.tz, NTP1, NTP2);
 
+  // проверка обновлений при каждом старте — пока память свободна и не раздроблена
+  bool manual = false;
+  if (File f = LittleFS.open(OTA_FILE, "r")) {
+    manual = f.parseInt();
+    otaRetries = f.parseInt();
+    f.close();
+    LittleFS.remove(OTA_FILE);
+  }
+  Serial.printf("[clock] update check at boot, heap=%u\n", ESP.getFreeHeap());
+  checkUpdate(manual);
+
   if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
   server.on("/", HTTP_GET, handleRoot);
   server.on("/save", HTTP_POST, handleSave);
@@ -882,20 +903,16 @@ void loop() {
     fetchWeather();
   }
 
-  // обновления: по кнопке, через минуту после старта и раз в сутки
+  // обновления: по кнопке, повтор после сбоя и раз в сутки — через перезагрузку (см. otaRebootForCheck)
   if (mode != M_SCROLL && WiFi.status() == WL_CONNECTED) {
     if (otaRequested) {
-      otaRequested = false;
-      checkUpdate(true);
-    } else if (!otaBootCheckDone && millis() > 60000) {
-      otaBootCheckDone = true;
-      checkUpdate(false);
+      delay(300);                                  // дать странице получить ответ
+      otaRebootForCheck(true, 0);
     } else if (otaRetryAt && (int32_t)(millis() - otaRetryAt) >= 0) {
-      checkUpdate(false);
-    } else if (t.tm_hour == OTA_HOUR && t.tm_min == OTA_MIN && otaLastDay != t.tm_yday) {
+      otaRebootForCheck(false, otaRetries);
+    } else if (t.tm_hour == OTA_HOUR && t.tm_min == OTA_MIN && otaLastDay != t.tm_yday && millis() > 120000) {
       otaLastDay = t.tm_yday;
-      otaRetries = 0;
-      checkUpdate(false);
+      otaRebootForCheck(false, 0);
     }
   }
 
