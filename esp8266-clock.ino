@@ -640,13 +640,16 @@ void handleRoot() {
   String h;
   h.reserve(7000);
   h += String("<!doctype html><html lang=") + T("ru", "en") + "><head><meta charset=utf-8>"
-       "<meta name=viewport content='width=device-width,initial-scale=1'><title>" + T("Часы", "Clock") + "</title><style>"
-       "body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:16px;background:#f4f4f4;color:#222}"
-       "fieldset{border:1px solid #ccc;border-radius:8px;margin:0 0 14px;background:#fff}"
-       "label{display:block;margin:8px 0}input,select{font-size:16px;padding:6px;box-sizing:border-box}"
-       "input[type=text],select{width:100%}input[type=number]{width:70px}"
+       "<meta name=viewport content='width=device-width,initial-scale=1'><meta name=theme-color content='#121212'><title>" + T("Часы", "Clock") + "</title><style>"
+       ":root{color-scheme:dark}"
+       "body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:16px;background:#121212;color:#e6e6e6}"
+       "h2{color:#fff}fieldset{border:1px solid #333;border-radius:8px;margin:0 0 14px;background:#1c1c1c}legend{color:#bbb}"
+       "label{display:block;margin:8px 0}input,select{font-size:16px;padding:6px;box-sizing:border-box;"
+       "background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:6px}"
+       "input[type=text],select{width:100%}input[type=number]{width:70px}input[type=range]{accent-color:#3b82f6;padding:0;border:0;background:none}"
+       "input[type=checkbox],input[type=radio]{accent-color:#3b82f6}"
        "button{font-size:17px;padding:10px 18px;border:0;border-radius:8px;background:#2563eb;color:#fff}"
-       ".msg{padding:10px;border-radius:8px;background:#fff3cd;margin-bottom:12px}.s{color:#666;font-size:14px}"
+       ".msg{padding:10px;border-radius:8px;background:#3a3000;color:#ffe9a6;margin-bottom:12px}.s{color:#9a9a9a;font-size:14px}"
        ".top{display:flex;align-items:center;justify-content:space-between;gap:12px}.top select{width:auto}"
        "</style></head><body>";
   // язык — в самом верху, меняется сразу
