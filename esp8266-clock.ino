@@ -1,7 +1,8 @@
 /*
   Часы на ESP8266 + MAX7219 (4 модуля 8x8, FC-16)
   - время по NTP (двоеточие не мигает)
-  - уличная температура с Open-Meteo (без ключа), город выбирается в настройках
+  - город выбирается в настройках, по нему же определяются уличная температура
+    (Open-Meteo, без ключа) и часовой пояс (с переходом на летнее время, где он есть)
   - шрифты из библиотеки U8g2 (только те, что влезают в 8 px высоты), выбор в настройках
   - дата бегущей строкой раз в минуту, ночная яркость
 
@@ -38,6 +39,7 @@
 #include <U8g2lib.h>
 #include <ESP8266httpUpdate.h>
 #include "version.h"
+#include "tz_db.h"
 
 // ---------- железо ----------
 #define HARDWARE_TYPE MD_MAX72XX::FC16_HW
@@ -86,7 +88,8 @@ const uint8_t FONT_COUNT = sizeof(FONTS) / sizeof(FONTS[0]);
 
 // ---------- настройки (хранятся в LittleFS /config.txt) ----------
 struct Config {
-  char    tz[48]     = "MSK-3";
+  char    tz[48]     = "MSK-3";            // POSIX TZ, вычисляется из tzName
+  char    tzName[40] = "Europe/Moscow";    // зона IANA города (из геокодера)
   uint8_t font       = 0;
   char    city[48]   = "Москва";
   char    place[96]  = "Москва, Россия";
@@ -95,6 +98,7 @@ struct Config {
   bool    showTemp   = true;
   uint8_t brDay      = 4;    // 0..15
   uint8_t brNight    = 0;
+  bool    nightOn    = true;
   uint8_t nightFrom  = 22;
   uint8_t nightTo    = 7;
   bool    flipX      = false;
@@ -122,6 +126,8 @@ time_t  tempTime = 0;
 uint32_t lastWeatherTry = 0;
 bool    weatherDue = true;
 String  lastMsg;
+int     previewBright = -1;     // предпросмотр яркости со страницы настроек
+uint32_t previewUntil = 0;
 String  otaStatus = "ещё не проверялось";
 bool    otaRequested = false;
 bool    otaBootCheckDone = false;
@@ -151,6 +157,8 @@ void loadConfig() {
     if (eq < 1) continue;
     String k = line.substring(0, eq), v = line.substring(eq + 1);
     if      (k == "tz")        strlcpy(cfg.tz, v.c_str(), sizeof(cfg.tz));
+    else if (k == "tzName")    strlcpy(cfg.tzName, v.c_str(), sizeof(cfg.tzName));
+    else if (k == "nightOn")   cfg.nightOn = v.toInt();
     else if (k == "font")      cfg.font = constrain(v.toInt(), 0, FONT_COUNT - 1);
     else if (k == "city")      strlcpy(cfg.city, v.c_str(), sizeof(cfg.city));
     else if (k == "place")     strlcpy(cfg.place, v.c_str(), sizeof(cfg.place));
@@ -170,6 +178,7 @@ void loadConfig() {
 void saveConfig() {
   File f = LittleFS.open(CFG_FILE, "w");
   if (!f) { Serial.println(F("[clock] config save failed")); return; }
+  f.printf("tzName=%s\nnightOn=%d\n", cfg.tzName, cfg.nightOn);
   f.printf("tz=%s\nfont=%u\ncity=%s\nplace=%s\nlat=%.5f\nlon=%.5f\nshowTemp=%d\n"
            "brDay=%u\nbrNight=%u\nnightFrom=%u\nnightTo=%u\nflipX=%d\nflipY=%d\n",
            cfg.tz, cfg.font, cfg.city, cfg.place, cfg.lat, cfg.lon, cfg.showTemp,
@@ -273,7 +282,47 @@ String jsonStr(const String& s, const char* key, int from) {
   return b > a ? s.substring(a, b) : "";
 }
 
-// город -> координаты (Open-Meteo Geocoding)
+// зона IANA ("Europe/Moscow") -> строка POSIX TZ из таблицы tz_db.h
+bool lookupPosixTz(const String& iana, char* out, size_t outSize) {
+  String key = iana;
+  key.replace('/', '_');
+  key.replace('-', 'm');   // так в TZ.h: Port-au-Prince -> PortmaumPrince
+  key.replace('+', 'p');
+  const char* p = TZ_DB;
+  while (pgm_read_byte(p)) {
+    size_t i = 0;
+    while (i < key.length() && pgm_read_byte(p + i) == (uint8_t)key[i]) i++;
+    const char* q = p + i;
+    bool match = i == key.length() && pgm_read_byte(q) == '\t';
+    while (pgm_read_byte(q) && pgm_read_byte(q) != '\t') q++;   // к значению
+    if (pgm_read_byte(q) == '\t') q++;
+    size_t n = 0;
+    while (pgm_read_byte(q) && pgm_read_byte(q) != '\n') {
+      if (match && n + 1 < outSize) out[n++] = pgm_read_byte(q);
+      q++;
+    }
+    if (match) { out[n] = 0; return true; }
+    p = pgm_read_byte(q) ? q + 1 : q;
+  }
+  return false;
+}
+
+// запасной путь, если зоны нет в таблице: текущее смещение от Open-Meteo (без правил летнего времени)
+bool offsetPosixTz(float lat, float lon, char* out, size_t outSize) {
+  char url[160];
+  snprintf(url, sizeof(url),
+           "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&timezone=auto&forecast_days=1",
+           lat, lon);
+  float off;
+  if (!jsonNum(httpsGet(url), "utc_offset_seconds", 0, off)) return false;
+  int m = (int)off / 60, am = abs(m);
+  // в POSIX знак обратный: UTC+3 -> "<+03>-3"
+  if (am % 60) snprintf(out, outSize, "<%c%02d%02d>%c%d:%02d", m >= 0 ? '+' : '-', am / 60, am % 60, m >= 0 ? '-' : '+', am / 60, am % 60);
+  else         snprintf(out, outSize, "<%c%02d>%c%d", m >= 0 ? '+' : '-', am / 60, m >= 0 ? '-' : '+', am / 60);
+  return true;
+}
+
+// город -> координаты и часовой пояс (Open-Meteo Geocoding)
 bool geocode(const char* city) {
   String body = httpsGet(String("https://geocoding-api.open-meteo.com/v1/search?count=1&language=ru&format=json&name=") +
                          urlEncode(city));
@@ -288,7 +337,17 @@ bool geocode(const char* city) {
   cfg.lat = lat;
   cfg.lon = lon;
   strlcpy(cfg.place, place.c_str(), sizeof(cfg.place));
-  Serial.printf("[clock] geocode '%s' -> %s (%.4f, %.4f)\n", city, cfg.place, lat, lon);
+
+  String zone = jsonStr(body, "timezone", r);
+  char posix[48];
+  if (zone.length() && lookupPosixTz(zone, posix, sizeof(posix))) {
+    strlcpy(cfg.tzName, zone.c_str(), sizeof(cfg.tzName));
+    strlcpy(cfg.tz, posix, sizeof(cfg.tz));
+  } else if (offsetPosixTz(lat, lon, posix, sizeof(posix))) {
+    strlcpy(cfg.tzName, zone.length() ? zone.c_str() : "по смещению", sizeof(cfg.tzName));
+    strlcpy(cfg.tz, posix, sizeof(cfg.tz));
+  }
+  Serial.printf("[clock] geocode '%s' -> %s (%.4f, %.4f) tz=%s %s\n", city, cfg.place, lat, lon, cfg.tzName, cfg.tz);
   return true;
 }
 
@@ -359,6 +418,11 @@ String esc(const String& s) {
   return r;
 }
 
+String rangeInput(const char* name, const char* label, int v) {
+  return String("<label>") + label + ": <b id=" + name + "V>" + v + "</b><br><input type=range style='width:100%' name=" +
+         name + " min=0 max=15 value=" + v + "></label>";
+}
+
 String numInput(const char* name, int v, int mn, int mx) {
   return String("<input type=number name=") + name + " min=" + mn + " max=" + mx + " value=" + v + ">";
 }
@@ -398,23 +462,27 @@ void handleRoot() {
   }
   h += F("</select></label><span class=s>Только шрифты высотой до 8 пикселей. Применяется сразу после сохранения.</span></fieldset>");
 
-  h += F("<fieldset><legend>Уличная температура</legend>");
+  h += F("<fieldset><legend>Город</legend>");
+  h += "<label><input type=text name=city value=\"" + esc(cfg.city) + "\"></label>";
+  h += "<span class=s>Найден: " + esc(cfg.place) + "<br>Часовой пояс: " + esc(cfg.tzName) + " (" + esc(cfg.tz) +
+       ")<br>По городу определяются температура и часовой пояс. Если нашёлся не тот город, уточни: «Киров, Кировская».</span>";
   h += String("<label><input type=checkbox name=showTemp value=1") + (cfg.showTemp ? " checked" : "") +
-       "> показывать на 15–19 и 45–49 секундах</label>";
-  h += "<label>Город<br><input type=text name=city value=\"" + esc(cfg.city) + "\"></label>";
-  h += "<span class=s>Найден: " + esc(cfg.place) + "</span></fieldset>";
+       "> показывать уличную температуру (на 15–19 и 45–49 секундах)</label></fieldset>";
 
   h += F("<fieldset><legend>Яркость</legend>");
-  h += "<label>Днём " + numInput("brDay", cfg.brDay, 0, 15) + " ночью " + numInput("brNight", cfg.brNight, 0, 15) + " (0–15)</label>";
+  h += rangeInput("brDay", "Днём", cfg.brDay);
+  h += String("<label><input type=checkbox name=nightOn value=1") + (cfg.nightOn ? " checked" : "") + "> отдельная ночная яркость</label>";
+  h += rangeInput("brNight", "Ночью", cfg.brNight);
   h += "<label>Ночь с " + numInput("nightFrom", cfg.nightFrom, 0, 23) + " до " + numInput("nightTo", cfg.nightTo, 0, 23) + " ч</label>";
-  h += F("</fieldset>");
+  h += F("<span class=s>Пока двигаешь ползунок, часы показывают эту яркость. Сохранить — кнопкой внизу.</span></fieldset>");
 
   h += F("<fieldset><legend>Прочее</legend>");
-  h += "<label>Часовой пояс (POSIX TZ)<br><input type=text name=tz value=\"" + esc(cfg.tz) + "\"></label>";
-  h += F("<span class=s>MSK-3 — Москва, &lt;+05&gt;-5 — Екатеринбург, &lt;+07&gt;-7 — Новосибирск, EET-2EEST,M3.5.0/3,M10.5.0/4 — Рига/Киев</span>");
   h += String("<label><input type=checkbox name=flipX value=1") + (cfg.flipX ? " checked" : "") + "> отразить по горизонтали</label>";
   h += String("<label><input type=checkbox name=flipY value=1") + (cfg.flipY ? " checked" : "") + "> отразить по вертикали</label>";
-  h += F("</fieldset><button type=submit>Сохранить</button></form></body></html>");
+  h += F("</fieldset><button type=submit>Сохранить</button></form>"
+         "<script>document.querySelectorAll('input[type=range]').forEach(function(r){"
+         "var o=document.getElementById(r.name+'V');r.addEventListener('input',function(){o.textContent=r.value;"
+         "fetch('/bright?v='+r.value)})})</script></body></html>");
   server.send(200, "text/html; charset=utf-8", h);
 }
 
@@ -429,21 +497,19 @@ void handleSave() {
   cfg.nightFrom = constrain(server.arg("nightFrom").toInt(), 0, 23);
   cfg.nightTo = constrain(server.arg("nightTo").toInt(), 0, 23);
 
-  String tz = server.arg("tz");
-  tz.trim();
-  if (tz.length() && tz != cfg.tz) {
-    strlcpy(cfg.tz, tz.c_str(), sizeof(cfg.tz));
-    configTime(cfg.tz, NTP1, NTP2);
-  }
+  cfg.nightOn = server.hasArg("nightOn");
+  previewUntil = 0;
 
   String city = server.arg("city");
   city.trim();
   lastMsg = "Сохранено";
   if (city.length() && city != cfg.city) {
+    String oldTz = cfg.tz;
     if (geocode(city.c_str())) {
       strlcpy(cfg.city, city.c_str(), sizeof(cfg.city));
       tempValid = false;
       weatherDue = true;
+      if (oldTz != cfg.tz) configTime(cfg.tz, NTP1, NTP2);
     } else {
       lastMsg = "Город «" + city + "» не найден, оставлен прежний";
     }
@@ -453,6 +519,13 @@ void handleSave() {
   lastIntensity = -1;
   server.sendHeader("Location", "/");
   server.send(303);
+}
+
+void handleBright() {
+  previewBright = constrain(server.arg("v").toInt(), 0, 15);
+  previewUntil = millis() + 5000;
+  setIntensity(previewBright);
+  server.send(204);
 }
 
 void handleOta() {
@@ -504,6 +577,7 @@ void setup() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/save", HTTP_POST, handleSave);
   server.on("/ota", HTTP_POST, handleOta);
+  server.on("/bright", HTTP_GET, handleBright);
   server.begin();
   Serial.printf("[clock] settings: http://%s.local/ or http://%s/\n", HOSTNAME, WiFi.localIP().toString().c_str());
 }
@@ -553,7 +627,8 @@ void loop() {
 
   bool night = (cfg.nightFrom > cfg.nightTo) ? (t.tm_hour >= cfg.nightFrom || t.tm_hour < cfg.nightTo)
                                              : (t.tm_hour >= cfg.nightFrom && t.tm_hour < cfg.nightTo);
-  setIntensity(night ? cfg.brNight : cfg.brDay);
+  if (previewUntil && (int32_t)(millis() - previewUntil) < 0) setIntensity(previewBright);
+  else setIntensity(cfg.nightOn && night ? cfg.brNight : cfg.brDay);
 
   if (mode == M_SCROLL) {
     if (millis() - scrollLast >= SCROLL_STEP_MS) {
