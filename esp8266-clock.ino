@@ -97,6 +97,7 @@ struct Config {
   float   lat        = 55.7522;
   float   lon        = 37.6156;
   bool    showTemp   = true;   // отдельный экран с температурой на 15–19 и 45–49 с
+  bool    scroll     = true;   // бегущая строка с датой раз в минуту
   bool    dateWeather = true;
   uint8_t lang       = 0;      // язык надписей на матрице: 0 — русский, 1 — английский  // погода словами и температура в бегущей строке после даты
   int8_t  brDay      = 4;    // -4..15, ниже 0 — программное затемнение
@@ -193,6 +194,7 @@ void loadConfig() {
     else if (k == "lon")       cfg.lon = v.toFloat();
     else if (k == "showTemp")  cfg.showTemp = v.toInt();
     else if (k == "dateWeather") cfg.dateWeather = v.toInt();
+    else if (k == "scroll")    cfg.scroll = v.toInt();
     else if (k == "lang")      cfg.lang = constrain(v.toInt(), 0, 1);
     else if (k == "brDay")     cfg.brDay = constrain(v.toInt(), BR_MIN, 15);
     else if (k == "brNight")   cfg.brNight = constrain(v.toInt(), BR_MIN, 15);
@@ -209,7 +211,7 @@ void saveConfig() {
   if (!f) { Serial.println(F("[clock] config save failed")); return; }
   f.printf("tzName=%s\nnightOn=%d\nnightMode=%u\nicons=%d\nanim=%u\n", cfg.tzName, cfg.nightOn, cfg.nightMode,
            cfg.icons, cfg.anim);
-  f.printf("dateWeather=%d\nlang=%u\n", cfg.dateWeather, cfg.lang);
+  f.printf("dateWeather=%d\nlang=%u\nscroll=%d\n", cfg.dateWeather, cfg.lang, cfg.scroll);
   f.printf("tz=%s\nfont=%u\ncity=%s\nplace=%s\nlat=%.5f\nlon=%.5f\nshowTemp=%d\n"
            "brDay=%d\nbrNight=%d\nnightFrom=%u\nnightTo=%u\nflipX=%d\nflipY=%d\n",
            cfg.tz, cfg.font, cfg.city, cfg.place, cfg.lat, cfg.lon, cfg.showTemp,
@@ -792,6 +794,8 @@ void handleRoot() {
        T("По городу определяются температура и часовой пояс. Если нашёлся не тот город, уточни: «Киров, Кировская».",
          "The city sets both the temperature and the time zone. If the wrong city is found, add the region: “Portland, Oregon”.") +
        "</span>";
+  h += String("<label><input type=checkbox name=scroll value=1") + (cfg.scroll ? " checked" : "") + "> " +
+       T("бегущая строка с датой раз в минуту", "scrolling date line once a minute") + "</label>";
   h += String("<label><input type=checkbox name=dateWeather value=1") + (cfg.dateWeather ? " checked" : "") + "> " +
        T("погода в бегущей строке после даты: «Вс, 6 декабря, снег, -5°C»",
          "weather in the scrolling line after the date: “Sun, 6 Dec, snow, -5°C”") + "</label>";
@@ -846,6 +850,7 @@ void handleSave() {
   if (f >= 0 && f < FONT_COUNT) cfg.font = f;
   cfg.showTemp = server.hasArg("showTemp");
   cfg.dateWeather = server.hasArg("dateWeather");
+  cfg.scroll = server.hasArg("scroll");
   cfg.flipX = server.hasArg("flipX");
   cfg.flipY = server.hasArg("flipY");
   cfg.brDay = constrain(server.arg("brDay").toInt(), BR_MIN, 15);
@@ -993,7 +998,7 @@ void loop() {
   }
 
   // погода: раз в 10 минут, при ошибке — повтор через минуту; не во время бегущей строки
-  bool needWeather = cfg.showTemp || cfg.dateWeather || (cfg.nightOn && cfg.nightMode == 1);
+  bool needWeather = cfg.showTemp || (cfg.scroll && cfg.dateWeather) || (cfg.nightOn && cfg.nightMode == 1);
   if (mode != M_SCROLL && needWeather && WiFi.status() == WL_CONNECTED &&
       (weatherDue || millis() - lastWeatherTry > (tempValid ? WEATHER_PERIOD : 60000UL))) {
     lastWeatherTry = millis();
@@ -1035,7 +1040,7 @@ void loop() {
   }
 
   // дата бегущей строкой на 30-й секунде
-  if (t.tm_sec == 30 && lastScrollMin != t.tm_min) {
+  if (cfg.scroll && t.tm_sec == 30 && lastScrollMin != t.tm_min) {
     lastScrollMin = t.tm_min;
     String line = String(DOW[cfg.lang][t.tm_wday]) + ", " + t.tm_mday + " " + MON[cfg.lang][t.tm_mon];
     const uint8_t* textFont = cfg.lang ? FONTS[cfg.font].font : FONTS[cfg.font].cyr;   // для английского хватает основного
