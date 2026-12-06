@@ -96,7 +96,8 @@ struct Config {
   float   lat        = 55.7522;
   float   lon        = 37.6156;
   bool    showTemp   = true;   // отдельный экран с температурой на 15–19 и 45–49 с
-  bool    dateWeather = true;  // погода словами и температура в бегущей строке после даты
+  bool    dateWeather = true;
+  uint8_t lang       = 0;      // язык надписей на матрице: 0 — русский, 1 — английский  // погода словами и температура в бегущей строке после даты
   uint8_t brDay      = 4;    // 0..15
   uint8_t brNight    = 0;
   bool    nightOn    = true;
@@ -154,9 +155,11 @@ uint32_t scrollLast = 0;
 int     lastScrollMin = -1;
 int     lastIntensity = -1;
 
-const char* DOW[] = {"Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"};
-const char* MON[] = {"января", "февраля", "марта", "апреля", "мая", "июня",
-                     "июля", "августа", "сентября", "октября", "ноября", "декабря"};
+const char* DOW[2][7] = {{"Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"},
+                         {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}};
+const char* MON[2][12] = {{"января", "февраля", "марта", "апреля", "мая", "июня",
+                           "июля", "августа", "сентября", "октября", "ноября", "декабря"},
+                          {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}};
 // бегущая строка из двух кусков: текст кириллическим шрифтом + температура шрифтом с «°»
 String  scrollText[2];
 const uint8_t* scrollFont[2] = {nullptr, nullptr};
@@ -184,6 +187,7 @@ void loadConfig() {
     else if (k == "lon")       cfg.lon = v.toFloat();
     else if (k == "showTemp")  cfg.showTemp = v.toInt();
     else if (k == "dateWeather") cfg.dateWeather = v.toInt();
+    else if (k == "lang")      cfg.lang = constrain(v.toInt(), 0, 1);
     else if (k == "brDay")     cfg.brDay = constrain(v.toInt(), 0, 15);
     else if (k == "brNight")   cfg.brNight = constrain(v.toInt(), 0, 15);
     else if (k == "nightFrom") cfg.nightFrom = constrain(v.toInt(), 0, 23);
@@ -199,7 +203,7 @@ void saveConfig() {
   if (!f) { Serial.println(F("[clock] config save failed")); return; }
   f.printf("tzName=%s\nnightOn=%d\nnightMode=%u\nicons=%d\nanim=%u\n", cfg.tzName, cfg.nightOn, cfg.nightMode,
            cfg.icons, cfg.anim);
-  f.printf("dateWeather=%d\n", cfg.dateWeather);
+  f.printf("dateWeather=%d\nlang=%u\n", cfg.dateWeather, cfg.lang);
   f.printf("tz=%s\nfont=%u\ncity=%s\nplace=%s\nlat=%.5f\nlon=%.5f\nshowTemp=%d\n"
            "brDay=%u\nbrNight=%u\nnightFrom=%u\nnightTo=%u\nflipX=%d\nflipY=%d\n",
            cfg.tz, cfg.font, cfg.city, cfg.place, cfg.lat, cfg.lon, cfg.showTemp,
@@ -447,7 +451,7 @@ bool offsetPosixTz(float lat, float lon, char* out, size_t outSize) {
 
 // город -> координаты и часовой пояс (Open-Meteo Geocoding)
 bool geocode(const char* city) {
-  String body = httpsGet(String("https://geocoding-api.open-meteo.com/v1/search?count=1&language=ru&format=json&name=") +
+  String body = httpsGet(String("https://geocoding-api.open-meteo.com/v1/search?count=1&language=") + (cfg.lang ? "en" : "ru") + "&format=json&name=" +
                          urlEncode(city));
   int r = body.indexOf("\"results\"");
   if (r < 0) return false;
@@ -483,31 +487,36 @@ int isoMinutes(const String& body, const char* key) {
   return body.substring(tpos + 1, tpos + 3).toInt() * 60 + body.substring(tpos + 4, tpos + 6).toInt();
 }
 
-// код погоды WMO -> слово
+// код погоды WMO -> слово на выбранном языке
+struct WeatherWord { uint8_t from, to; const char* ru; const char* en; };
+const WeatherWord WORDS[] = {
+  {0, 0,   "ясно",                  "clear"},
+  {1, 1,   "малооблачно",           "mostly clear"},
+  {2, 2,   "переменная облачность", "partly cloudy"},
+  {3, 3,   "пасмурно",              "overcast"},
+  {45, 48, "туман",                 "fog"},
+  {51, 55, "морось",                "drizzle"},
+  {56, 57, "ледяная морось",        "freezing drizzle"},
+  {61, 61, "небольшой дождь",       "light rain"},
+  {63, 63, "дождь",                 "rain"},
+  {65, 65, "сильный дождь",         "heavy rain"},
+  {66, 67, "ледяной дождь",         "freezing rain"},
+  {71, 71, "небольшой снег",        "light snow"},
+  {73, 73, "снег",                  "snow"},
+  {75, 75, "сильный снег",          "heavy snow"},
+  {77, 77, "снежная крупа",         "snow grains"},
+  {80, 81, "ливень",                "showers"},
+  {82, 82, "сильный ливень",        "heavy showers"},
+  {85, 86, "снегопад",              "snow showers"},
+  {95, 95, "гроза",                 "thunderstorm"},
+  {96, 99, "гроза с градом",        "thunderstorm with hail"},
+};
+
 const char* weatherWord() {
-  switch (weatherCode) {
-    case 0:  return "ясно";
-    case 1:  return "малооблачно";
-    case 2:  return "переменная облачность";
-    case 3:  return "пасмурно";
-    case 45: case 48: return "туман";
-    case 51: case 53: case 55: return "морось";
-    case 56: case 57: return "ледяная морось";
-    case 61: return "небольшой дождь";
-    case 63: return "дождь";
-    case 65: return "сильный дождь";
-    case 66: case 67: return "ледяной дождь";
-    case 71: return "небольшой снег";
-    case 73: return "снег";
-    case 75: return "сильный снег";
-    case 77: return "снежная крупа";
-    case 80: case 81: return "ливень";
-    case 82: return "сильный ливень";
-    case 85: case 86: return "снегопад";
-    case 95: return "гроза";
-    case 96: case 99: return "гроза с градом";
-    default: return "";
-  }
+  if (weatherCode < 0) return "";
+  for (const auto& w : WORDS)
+    if (weatherCode >= w.from && weatherCode <= w.to) return cfg.lang ? w.en : w.ru;
+  return "";
 }
 
 // код погоды WMO -> иконка
@@ -686,6 +695,8 @@ void handleRoot() {
   h += F("<span class=s>Пока двигаешь ползунок, часы показывают эту яркость. Сохранить — кнопкой внизу.</span></fieldset>");
 
   h += F("<fieldset><legend>Прочее</legend>");
+  h += String("<label>Язык надписей на часах<br><select name=lang><option value=0") + (cfg.lang == 0 ? " selected" : "") +
+       ">Русский</option><option value=1" + (cfg.lang == 1 ? " selected" : "") + ">English</option></select></label>";
   h += String("<label><input type=checkbox name=flipX value=1") + (cfg.flipX ? " checked" : "") + "> отразить по горизонтали</label>";
   h += String("<label><input type=checkbox name=flipY value=1") + (cfg.flipY ? " checked" : "") + "> отразить по вертикали</label>";
   h += F("</fieldset><button type=submit>Сохранить</button></form>"
@@ -700,6 +711,7 @@ void handleSave() {
   if (f >= 0 && f < FONT_COUNT) cfg.font = f;
   cfg.showTemp = server.hasArg("showTemp");
   cfg.dateWeather = server.hasArg("dateWeather");
+  cfg.lang = server.arg("lang") == "1" ? 1 : 0;
   cfg.flipX = server.hasArg("flipX");
   cfg.flipY = server.hasArg("flipY");
   cfg.brDay = constrain(server.arg("brDay").toInt(), 0, 15);
@@ -865,13 +877,14 @@ void loop() {
   // дата бегущей строкой на 30-й секунде
   if (t.tm_sec == 30 && lastScrollMin != t.tm_min) {
     lastScrollMin = t.tm_min;
-    String line = String(DOW[t.tm_wday]) + ", " + t.tm_mday + " " + MON[t.tm_mon];
+    String line = String(DOW[cfg.lang][t.tm_wday]) + ", " + t.tm_mday + " " + MON[cfg.lang][t.tm_mon];
+    const uint8_t* textFont = cfg.lang ? FONTS[cfg.font].font : FONTS[cfg.font].cyr;   // для английского хватает основного
     if (cfg.dateWeather && tempValid) {
       const char* w = weatherWord();
       if (*w) line += String(", ") + w;
-      startScroll(line + ", ", FONTS[cfg.font].cyr, tempText(true), FONTS[cfg.font].font);
+      startScroll(line + ", ", textFont, tempText(true), FONTS[cfg.font].font);
     } else {
-      startScroll(line, FONTS[cfg.font].cyr);
+      startScroll(line, textFont);
     }
     shown = "";
     return;
