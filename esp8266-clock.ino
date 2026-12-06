@@ -111,6 +111,10 @@ struct Config {
 } cfg;
 const char* CFG_FILE = "/config.txt";
 
+// выбор текста по языку настроек (страница и сообщения). Строки лежат во флеше, а не в ОЗУ:
+// ОЗУ нужно под TLS при загрузке обновлений.
+#define T(ru, en) (cfg.lang ? FPSTR(PSTR(en)) : FPSTR(PSTR(ru)))
+
 // ---------- глобальные ----------
 MD_MAX72XX mx(HARDWARE_TYPE, DATA_PIN, CLK_PIN, CS_PIN, MAX_DEVICES);
 
@@ -624,7 +628,7 @@ String esc(const String& s) {
   return r;
 }
 
-String rangeInput(const char* name, const char* label, int v) {
+String rangeInput(const char* name, const __FlashStringHelper* label, int v) {
   return String("<label>") + label + ": <b id=" + name + "V>" + v + "</b><br><input type=range style='width:100%' name=" +
          name + " min=0 max=15 value=" + v + "></label>";
 }
@@ -633,25 +637,27 @@ String numInput(const char* name, int v, int mn, int mx) {
   return String("<input type=number name=") + name + " min=" + mn + " max=" + mx + " value=" + v + ">";
 }
 
-// выбор текста по языку настроек (страница и сообщения)
-const char* T(const char* ru, const char* en) { return cfg.lang ? en : ru; }
 
 void handleRoot() {
   String h;
   h.reserve(7000);
-  h += String("<!doctype html><html lang=") + T("ru", "en") + "><head><meta charset=utf-8>"
-       "<meta name=viewport content='width=device-width,initial-scale=1'><meta name=theme-color content='#121212'><title>" + T("Часы", "Clock") + "</title><style>"
-       ":root{color-scheme:dark}"
-       "body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:16px;background:#121212;color:#e6e6e6}"
-       "h2{color:#fff}fieldset{border:1px solid #333;border-radius:8px;margin:0 0 14px;background:#1c1c1c}legend{color:#bbb}"
-       "label{display:block;margin:8px 0}input,select{font-size:16px;padding:6px;box-sizing:border-box;"
-       "background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:6px}"
-       "input[type=text],select{width:100%}input[type=number]{width:70px}input[type=range]{accent-color:#3b82f6;padding:0;border:0;background:none}"
-       "input[type=checkbox],input[type=radio]{accent-color:#3b82f6}"
-       "button{font-size:17px;padding:10px 18px;border:0;border-radius:8px;background:#2563eb;color:#fff}"
-       ".msg{padding:10px;border-radius:8px;background:#3a3000;color:#ffe9a6;margin-bottom:12px}.s{color:#9a9a9a;font-size:14px}"
-       ".top{display:flex;align-items:center;justify-content:space-between;gap:12px}.top select{width:auto}"
-       "</style></head><body>";
+  h += F("<!doctype html><html lang=");
+  h += T("ru", "en");
+  h += F("><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+         "<meta name=theme-color content='#121212'><title>");
+  h += T("Часы", "Clock");
+  h += F("</title><style>"
+         ":root{color-scheme:dark}"
+         "body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:16px;background:#121212;color:#e6e6e6}"
+         "h2{color:#fff}fieldset{border:1px solid #333;border-radius:8px;margin:0 0 14px;background:#1c1c1c}legend{color:#bbb}"
+         "label{display:block;margin:8px 0}input,select{font-size:16px;padding:6px;box-sizing:border-box;"
+         "background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:6px}"
+         "input[type=text],select{width:100%}input[type=number]{width:70px}input[type=range]{accent-color:#3b82f6;padding:0;border:0;background:none}"
+         "input[type=checkbox],input[type=radio]{accent-color:#3b82f6}"
+         "button{font-size:17px;padding:10px 18px;border:0;border-radius:8px;background:#2563eb;color:#fff}"
+         ".msg{padding:10px;border-radius:8px;background:#3a3000;color:#ffe9a6;margin-bottom:12px}.s{color:#9a9a9a;font-size:14px}"
+         ".top{display:flex;align-items:center;justify-content:space-between;gap:12px}.top select{width:auto}"
+         "</style></head><body>");
   // язык — в самом верху, меняется сразу
   h += String("<div class=top><h2>") + T("Часы", "Clock") + "</h2><select aria-label='Language' "
        "onchange=\"fetch('/lang?v='+this.value,{method:'POST'}).then(function(){location.reload()})\">"
@@ -687,7 +693,7 @@ void handleRoot() {
   const char* ANIMS_RU[] = {"без анимации", "уезжают вверх", "уезжают вниз", "рассыпаются"};
   const char* ANIMS_EN[] = {"no animation", "slide up", "slide down", "dissolve"};
   for (uint8_t i = 0; i < 4; i++)
-    h += "<option value=" + String(i) + (i == cfg.anim ? " selected>" : ">") + T(ANIMS_RU[i], ANIMS_EN[i]) + "</option>";
+    h += "<option value=" + String(i) + (i == cfg.anim ? " selected>" : ">") + (cfg.lang ? ANIMS_EN[i] : ANIMS_RU[i]) + "</option>";
   h += F("</select></label></fieldset>");
 
   h += String("<fieldset><legend>") + T("Город", "City") + "</legend>";
