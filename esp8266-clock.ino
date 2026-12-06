@@ -293,7 +293,7 @@ void statusScreen(const char* word, int dots) {
   fb.clearBuffer();
   fb.setFont(u8g2_font_4x6_tf);
   int w = fb.getStrWidth(word);
-  fb.drawStr((WIDTH - w) / 2, 5, word);       // строки 0–5, хвостик «p» — в строке 5
+  fb.drawStr((WIDTH - w) / 2, 6, word);       // строки 1–6, хвостик «p» — в строке 6
   for (int i = 0; i < dots && i < STATUS_DOTS; i++) fb.drawPixel(1 + i * 2, 7);
   uint8_t cols[WIDTH];
   memcpy(cols, fb.getBufferPtr(), WIDTH);
