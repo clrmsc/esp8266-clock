@@ -1,0 +1,41 @@
+name: Release firmware
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: esp8266-clock   # имя папки должно совпадать с именем .ino
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Install core and libraries
+        run: |
+          URL=https://arduino.esp8266.com/stable/package_esp8266com_index.json
+          arduino-cli core update-index --additional-urls $URL
+          arduino-cli core install esp8266:esp8266@3.1.2 --additional-urls $URL
+          arduino-cli lib install MD_MAX72XX@3.5.1 U8g2@2.36.19 WiFiManager@2.0.17
+
+      - name: Build
+        working-directory: esp8266-clock
+        run: |
+          echo "#pragma once" > version.h
+          echo "#define FW_VERSION \"${GITHUB_REF_NAME}\"" >> version.h
+          arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2:eesz=4M2M --output-dir build .
+          cp build/esp8266-clock.ino.bin ../firmware.bin
+          echo -n "${GITHUB_REF_NAME}" > ../version.txt
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" firmware.bin version.txt \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
