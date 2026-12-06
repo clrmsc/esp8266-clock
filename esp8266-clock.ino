@@ -287,14 +287,16 @@ void renderText(const String& s, int icon, uint8_t* dst) {
   memcpy(dst, fb.getBufferPtr(), WIDTH);
 }
 
-// экран состояния: мелкое слово сверху, под ним ряд точек (до 16, через пиксель)
+// экран состояния: мелкое слово сверху, под ним ряд точек:
+// через пиксель (до 16) или сплошной полосой (solid, до 32)
 const uint8_t STATUS_DOTS = WIDTH / 2;
-void statusScreen(const char* word, int dots) {
+void statusScreen(const char* word, int dots, bool solid = false) {
   fb.clearBuffer();
   fb.setFont(u8g2_font_4x6_tf);
   int w = fb.getStrWidth(word);
   fb.drawStr((WIDTH - w) / 2, 6, word);       // строки 1–6, хвостик «p» — в строке 6
-  for (int i = 0; i < dots && i < STATUS_DOTS; i++) fb.drawPixel(1 + i * 2, 7);
+  if (solid) for (int i = 0; i < dots && i < WIDTH; i++) fb.drawPixel(i, 7);
+  else       for (int i = 0; i < dots && i < STATUS_DOTS; i++) fb.drawPixel(1 + i * 2, 7);
   uint8_t cols[WIDTH];
   memcpy(cols, fb.getBufferPtr(), WIDTH);
   outCols(cols);
@@ -587,8 +589,8 @@ String hhmm(int m) {
 void otaProgress(int cur, int total) {
   static int lastPct = -1;
   int pct = total > 0 ? (int)((int64_t)cur * 100 / total) : 0;
-  int dots = pct * STATUS_DOTS / 100;
-  if (dots != lastPct) { lastPct = dots; statusScreen("update", dots); }
+  int dots = pct * WIDTH / 100;
+  if (dots != lastPct) { lastPct = dots; statusScreen("update", dots, true); }
 }
 
 void otaScheduleRetry() {
