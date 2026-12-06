@@ -60,29 +60,29 @@ const char* GH_REPO = "clrmsc/esp8266-clock";
 const uint8_t OTA_HOUR = 4, OTA_MIN = 10;          // ежедневная проверка обновлений
 
 // ---------- шрифты U8g2, которые влезают в 8 px ----------
-struct FontItem { const char* name; const uint8_t* font; };
+struct FontItem { const char* name; const uint8_t* font; const uint8_t* cyr; };   // cyr — похожий шрифт с кириллицей для даты
 const FontItem FONTS[] = {
-  {"5x7",                 u8g2_font_5x7_tf},
-  {"5x8",                 u8g2_font_5x8_tf},
-  {"4x6",                 u8g2_font_4x6_tf},
-  {"tom_thumb_4x6",       u8g2_font_tom_thumb_4x6_tf},
-  {"6x10",                u8g2_font_6x10_tf},
-  {"6x12",                u8g2_font_6x12_tf},
-  {"t0_11",               u8g2_font_t0_11_tf},
-  {"t0_11b (жирный)",     u8g2_font_t0_11b_tf},
-  {"t0_12",               u8g2_font_t0_12_tf},
-  {"t0_12b (жирный)",     u8g2_font_t0_12b_tf},
-  {"profont10",           u8g2_font_profont10_tf},
-  {"profont11",           u8g2_font_profont11_tf},
-  {"profont12",           u8g2_font_profont12_tf},
-  {"synchronizer_nbp",    u8g2_font_synchronizer_nbp_tf},
-  {"smolfont",            u8g2_font_smolfont_tf},
-  {"NokiaSmallPlain",     u8g2_font_NokiaSmallPlain_tf},
-  {"boutique_bitmap_7x7", u8g2_font_boutique_bitmap_7x7_tf},
-  {"courR08",             u8g2_font_courR08_tf},
-  {"trixel_square",       u8g2_font_trixel_square_tf},
-  {"helvR08",             u8g2_font_helvR08_tf},
-  {"helvB08 (жирный)",    u8g2_font_helvB08_tf},
+  {"5x7",                 u8g2_font_5x7_tf, u8g2_font_5x7_t_cyrillic},
+  {"5x8",                 u8g2_font_5x8_tf, u8g2_font_5x8_t_cyrillic},
+  {"4x6",                 u8g2_font_4x6_tf, u8g2_font_4x6_t_cyrillic},
+  {"tom_thumb_4x6",       u8g2_font_tom_thumb_4x6_tf, u8g2_font_4x6_t_cyrillic},
+  {"6x10",                u8g2_font_6x10_tf, u8g2_font_6x12_t_cyrillic},
+  {"6x12",                u8g2_font_6x12_tf, u8g2_font_6x12_t_cyrillic},
+  {"t0_11",               u8g2_font_t0_11_tf, u8g2_font_6x12_t_cyrillic},
+  {"t0_11b (жирный)",     u8g2_font_t0_11b_tf, u8g2_font_6x12_t_cyrillic},
+  {"t0_12",               u8g2_font_t0_12_tf, u8g2_font_6x12_t_cyrillic},
+  {"t0_12b (жирный)",     u8g2_font_t0_12b_tf, u8g2_font_6x12_t_cyrillic},
+  {"profont10",           u8g2_font_profont10_tf, u8g2_font_5x8_t_cyrillic},
+  {"profont11",           u8g2_font_profont11_tf, u8g2_font_6x12_t_cyrillic},
+  {"profont12",           u8g2_font_profont12_tf, u8g2_font_6x12_t_cyrillic},
+  {"synchronizer_nbp",    u8g2_font_synchronizer_nbp_tf, u8g2_font_5x7_t_cyrillic},
+  {"smolfont",            u8g2_font_smolfont_tf, u8g2_font_4x6_t_cyrillic},
+  {"NokiaSmallPlain",     u8g2_font_NokiaSmallPlain_tf, u8g2_font_6x12_t_cyrillic},
+  {"boutique_bitmap_7x7", u8g2_font_boutique_bitmap_7x7_tf, u8g2_font_5x8_t_cyrillic},
+  {"courR08",             u8g2_font_courR08_tf, u8g2_font_5x7_t_cyrillic},
+  {"trixel_square",       u8g2_font_trixel_square_tf, u8g2_font_4x6_t_cyrillic},
+  {"helvR08",             u8g2_font_helvR08_tf, u8g2_font_5x8_t_cyrillic},
+  {"helvB08 (жирный)",    u8g2_font_helvB08_tf, u8g2_font_5x8_t_cyrillic},
 };
 const uint8_t FONT_COUNT = sizeof(FONTS) / sizeof(FONTS[0]);
 
@@ -149,9 +149,11 @@ uint32_t scrollLast = 0;
 int     lastScrollMin = -1;
 int     lastIntensity = -1;
 
-const char* DOW[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-const char* MON[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+const char* DOW[] = {"Воскресенье", "Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота"};
+const char* MON[] = {"января", "февраля", "марта", "апреля", "мая", "июня",
+                     "июля", "августа", "сентября", "октября", "ноября", "декабря"};
+String  scrollText;
+const uint8_t* scrollFont = nullptr;
 
 // ================= конфиг =================
 void loadConfig() {
@@ -318,16 +320,22 @@ void animateTo(const uint8_t* nxt, const bool* mask) {
   outCols(nxt);
 }
 
-void startScroll(const String& s) {
-  fb.clearBuffer();
-  fb.setFont(FONTS[cfg.font].font);
-  int w = fb.getUTF8Width(s.c_str());
-  if (w > FB_W - WIDTH) w = FB_W - WIDTH;
-  fb.drawUTF8(WIDTH, baselineY(), s.c_str());   // текст начинается сразу за правым краем
+// бегущая строка любой длины: на каждом шаге текст перерисовывается со сдвигом
+void startScroll(const String& s, const uint8_t* font) {
+  scrollText = s;
+  scrollFont = font;
+  fb.setFont(font);
   scrollOff = 0;
-  scrollEnd = WIDTH + w;
+  scrollEnd = WIDTH + fb.getUTF8Width(s.c_str());
   scrollLast = 0;
   mode = M_SCROLL;
+}
+
+void scrollStep() {
+  fb.clearBuffer();
+  fb.setFont(scrollFont);
+  fb.drawUTF8(WIDTH - scrollOff, baselineY(), scrollText.c_str());   // x уходит в минус — U8g2 обрезает сам
+  pushWindow(0);
 }
 
 void setIntensity(int v) {
@@ -781,7 +789,7 @@ void loop() {
   if (mode == M_SCROLL) {
     if (millis() - scrollLast >= SCROLL_STEP_MS) {
       scrollLast = millis();
-      pushWindow(scrollOff);
+      scrollStep();
       if (++scrollOff > scrollEnd) { mode = M_TIME; forceRedraw = true; }
     }
     return;
@@ -790,9 +798,9 @@ void loop() {
   // дата бегущей строкой на 30-й секунде
   if (t.tm_sec == 30 && lastScrollMin != t.tm_min) {
     lastScrollMin = t.tm_min;
-    char b[32];
-    snprintf(b, sizeof(b), "%s %d %s", DOW[t.tm_wday], t.tm_mday, MON[t.tm_mon]);
-    startScroll(b);
+    char b[64];
+    snprintf(b, sizeof(b), "%s, %d %s", DOW[t.tm_wday], t.tm_mday, MON[t.tm_mon]);
+    startScroll(b, FONTS[cfg.font].cyr);
     shown = "";
     return;
   }
