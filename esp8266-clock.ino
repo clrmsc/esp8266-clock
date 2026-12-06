@@ -139,6 +139,10 @@ String  otaStatus = "ещё не проверялось";
 bool    otaRequested = false;
 bool    otaBootCheckDone = false;
 int     otaLastDay = -1;
+uint32_t otaRetryAt = 0;          // millis() следующей попытки после сбоя, 0 — не нужна
+uint8_t otaRetries = 0;
+const uint32_t OTA_RETRY_MS = 30UL * 60 * 1000;
+const uint8_t OTA_MAX_RETRIES = 6; // не больше 6 повторов (3 часа) до следующей плановой проверки
 
 enum Mode { M_TIME, M_TEMP, M_SCROLL };
 Mode    mode = M_TIME;
@@ -518,11 +522,25 @@ void otaProgress(int cur, int total) {
   if (pct != lastPct) { lastPct = pct; showCentered(String(pct) + "%"); }
 }
 
+void otaScheduleRetry() {
+  if (otaRetries >= OTA_MAX_RETRIES) { otaRetryAt = 0; return; }
+  otaRetries++;
+  otaRetryAt = millis() + OTA_RETRY_MS;
+  if (!otaRetryAt) otaRetryAt = 1;
+  otaStatus += ", повтор через 30 минут";
+}
+
 void checkUpdate(bool manual) {
+  otaRetryAt = 0;
   String base = String("https://github.com/") + GH_REPO + "/releases/latest/download/";
   String latest = httpsGet(base + "version.txt");
   latest.trim();
-  if (!latest.length() || latest.length() > 32) { otaStatus = "не удалось проверить (нет связи с GitHub)"; return; }
+  if (!latest.length() || latest.length() > 32) {
+    otaStatus = "не удалось проверить (нет связи с GitHub)";
+    otaScheduleRetry();
+    return;
+  }
+  otaRetries = 0;
   if (latest == FW_VERSION) { otaStatus = "установлена последняя версия " + latest; return; }
   if (!manual && strcmp(FW_VERSION, "dev") == 0) {
     otaStatus = "dev-сборка, автообновление выключено; в релизе " + latest;
@@ -540,6 +558,7 @@ void checkUpdate(bool manual) {
   // сюда попадаем только при ошибке или если обновлять нечего
   otaStatus = "ошибка обновления до " + latest + ": " + ESPhttpUpdate.getLastErrorString();
   Serial.printf("[clock] OTA failed (%d): %s\n", (int)r, ESPhttpUpdate.getLastErrorString().c_str());
+  otaScheduleRetry();
   server.begin();
   forceRedraw = true;
 }
@@ -769,8 +788,11 @@ void loop() {
     } else if (!otaBootCheckDone && millis() > 60000) {
       otaBootCheckDone = true;
       checkUpdate(false);
+    } else if (otaRetryAt && (int32_t)(millis() - otaRetryAt) >= 0) {
+      checkUpdate(false);
     } else if (t.tm_hour == OTA_HOUR && t.tm_min == OTA_MIN && otaLastDay != t.tm_yday) {
       otaLastDay = t.tm_yday;
+      otaRetries = 0;
       checkUpdate(false);
     }
   }
