@@ -287,6 +287,19 @@ void renderText(const String& s, int icon, uint8_t* dst) {
   memcpy(dst, fb.getBufferPtr(), WIDTH);
 }
 
+// экран состояния: мелкое слово сверху, под ним ряд точек (до 16, через пиксель)
+const uint8_t STATUS_DOTS = WIDTH / 2;
+void statusScreen(const char* word, int dots) {
+  fb.clearBuffer();
+  fb.setFont(u8g2_font_4x6_tf);
+  int w = fb.getStrWidth(word);
+  fb.drawStr((WIDTH - w) / 2, 5, word);       // строки 0–5, хвостик «p» — в строке 5
+  for (int i = 0; i < dots && i < STATUS_DOTS; i++) fb.drawPixel(1 + i * 2, 7);
+  uint8_t cols[WIDTH];
+  memcpy(cols, fb.getBufferPtr(), WIDTH);
+  outCols(cols);
+}
+
 void showCentered(const String& s) {
   uint8_t cols[WIDTH];
   renderText(s, -1, cols);
@@ -574,7 +587,8 @@ String hhmm(int m) {
 void otaProgress(int cur, int total) {
   static int lastPct = -1;
   int pct = total > 0 ? (int)((int64_t)cur * 100 / total) : 0;
-  if (pct != lastPct) { lastPct = pct; showCentered(String(pct) + "%"); }
+  int dots = pct * STATUS_DOTS / 100;
+  if (dots != lastPct) { lastPct = dots; statusScreen("update", dots); }
 }
 
 void otaScheduleRetry() {
@@ -592,7 +606,7 @@ void otaRebootForCheck(bool manual, uint8_t retries) {
   File f = LittleFS.open(OTA_FILE, "w");
   if (f) { f.printf("%d %u\n", manual, retries); f.close(); }
   Serial.printf("[clock] reboot for update check (manual=%d, retry=%u)\n", manual, retries);
-  showCentered("UPD");
+  statusScreen("update", 0);
   delay(300);
   ESP.restart();
 }
@@ -614,7 +628,7 @@ void checkUpdate(bool manual) {
     return;
   }
   Serial.printf("[clock] OTA %s -> %s\n", FW_VERSION, latest.c_str());
-  showCentered("UPD");
+  statusScreen("update", 0);
   WiFiClientSecure client;
   client.setInsecure();
   ESPhttpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
@@ -816,20 +830,37 @@ void handleOta() {
 
 // ================= Wi-Fi =================
 void connectWiFi() {
-  WiFiManager wm;
   WiFi.mode(WIFI_STA);
+  // сначала сами подключаемся к сохранённой сети — с точками на экране
+  if (WiFi.SSID().length()) {
+    WiFi.begin();
+    uint32_t t0 = millis();
+    int dots = 0;
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
+      statusScreen("connect", dots);
+      dots = dots >= STATUS_DOTS ? 0 : dots + 1;
+      delay(250);
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+      statusScreen("connect", STATUS_DOTS);
+      delay(300);
+      return;
+    }
+  }
+  // не вышло или сети нет — WiFiManager: ещё попытка, потом точка доступа Clock-Setup
+  WiFiManager wm;
   wm.setAPCallback([](WiFiManager*) { showCentered("AP"); });
   wm.setConnectTimeout(20);
   wm.setConfigPortalTimeout(PORTAL_TIMEOUT);
   wm.setTitle("Clock");
-  showCentered("WiFi");
+  statusScreen("connect", 0);
   if (!wm.autoConnect(AP_NAME)) {     // никто не настроил за PORTAL_TIMEOUT — пробуем заново
     showCentered("noWiFi");
     delay(2000);
     ESP.restart();
   }
-  showCentered("OK");
-  delay(500);
+  statusScreen("connect", STATUS_DOTS);
+  delay(300);
 }
 
 bool timeValid(const tm& t) { return t.tm_year + 1900 >= 2024; }
