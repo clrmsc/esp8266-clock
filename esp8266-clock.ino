@@ -95,7 +95,8 @@ struct Config {
   char    place[96]  = "Москва, Россия";
   float   lat        = 55.7522;
   float   lon        = 37.6156;
-  bool    showTemp   = true;
+  bool    showTemp   = true;   // отдельный экран с температурой на 15–19 и 45–49 с
+  bool    dateWeather = true;  // погода словами и температура в бегущей строке после даты
   uint8_t brDay      = 4;    // 0..15
   uint8_t brNight    = 0;
   bool    nightOn    = true;
@@ -156,8 +157,9 @@ int     lastIntensity = -1;
 const char* DOW[] = {"Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"};
 const char* MON[] = {"января", "февраля", "марта", "апреля", "мая", "июня",
                      "июля", "августа", "сентября", "октября", "ноября", "декабря"};
-String  scrollText;
-const uint8_t* scrollFont = nullptr;
+// бегущая строка из двух кусков: текст кириллическим шрифтом + температура шрифтом с «°»
+String  scrollText[2];
+const uint8_t* scrollFont[2] = {nullptr, nullptr};
 
 // ================= конфиг =================
 void loadConfig() {
@@ -181,6 +183,7 @@ void loadConfig() {
     else if (k == "lat")       cfg.lat = v.toFloat();
     else if (k == "lon")       cfg.lon = v.toFloat();
     else if (k == "showTemp")  cfg.showTemp = v.toInt();
+    else if (k == "dateWeather") cfg.dateWeather = v.toInt();
     else if (k == "brDay")     cfg.brDay = constrain(v.toInt(), 0, 15);
     else if (k == "brNight")   cfg.brNight = constrain(v.toInt(), 0, 15);
     else if (k == "nightFrom") cfg.nightFrom = constrain(v.toInt(), 0, 23);
@@ -196,6 +199,7 @@ void saveConfig() {
   if (!f) { Serial.println(F("[clock] config save failed")); return; }
   f.printf("tzName=%s\nnightOn=%d\nnightMode=%u\nicons=%d\nanim=%u\n", cfg.tzName, cfg.nightOn, cfg.nightMode,
            cfg.icons, cfg.anim);
+  f.printf("dateWeather=%d\n", cfg.dateWeather);
   f.printf("tz=%s\nfont=%u\ncity=%s\nplace=%s\nlat=%.5f\nlon=%.5f\nshowTemp=%d\n"
            "brDay=%u\nbrNight=%u\nnightFrom=%u\nnightTo=%u\nflipX=%d\nflipY=%d\n",
            cfg.tz, cfg.font, cfg.city, cfg.place, cfg.lat, cfg.lon, cfg.showTemp,
@@ -324,21 +328,32 @@ void animateTo(const uint8_t* nxt, const bool* mask) {
   outCols(nxt);
 }
 
-// бегущая строка любой длины: на каждом шаге текст перерисовывается со сдвигом
-void startScroll(const String& s, const uint8_t* font) {
-  scrollText = s;
-  scrollFont = font;
-  fb.setFont(font);
+// бегущая строка любой длины: на каждом шаге текст перерисовывается со сдвигом.
+// Второй кусок (температура) рисуется своим шрифтом: в кириллических шрифтах U8g2 нет знака «°».
+void startScroll(const String& a, const uint8_t* fa, const String& b = "", const uint8_t* fbFont = nullptr) {
+  scrollText[0] = a; scrollFont[0] = fa;
+  scrollText[1] = b; scrollFont[1] = fbFont;
+  int w = 0;
+  for (int k = 0; k < 2; k++) {
+    if (!scrollFont[k] || !scrollText[k].length()) continue;
+    fb.setFont(scrollFont[k]);
+    w += fb.getUTF8Width(scrollText[k].c_str());
+  }
   scrollOff = 0;
-  scrollEnd = WIDTH + fb.getUTF8Width(s.c_str());
+  scrollEnd = WIDTH + w;
   scrollLast = 0;
   mode = M_SCROLL;
 }
 
 void scrollStep() {
   fb.clearBuffer();
-  fb.setFont(scrollFont);
-  fb.drawUTF8(WIDTH - scrollOff, baselineY(), scrollText.c_str());   // x уходит в минус — U8g2 обрезает сам
+  int x = WIDTH - scrollOff;                       // x уходит в минус — U8g2 обрезает сам
+  for (int k = 0; k < 2; k++) {
+    if (!scrollFont[k] || !scrollText[k].length()) continue;
+    fb.setFont(scrollFont[k]);
+    fb.drawUTF8(x, baselineY(), scrollText[k].c_str());
+    x += fb.getUTF8Width(scrollText[k].c_str());
+  }
   pushWindow(0);
 }
 
@@ -466,6 +481,33 @@ int isoMinutes(const String& body, const char* key) {
   int tpos = body.indexOf('T', i + strlen(key) + 4);
   if (tpos < 0 || tpos + 5 >= (int)body.length()) return -1;
   return body.substring(tpos + 1, tpos + 3).toInt() * 60 + body.substring(tpos + 4, tpos + 6).toInt();
+}
+
+// код погоды WMO -> слово
+const char* weatherWord() {
+  switch (weatherCode) {
+    case 0:  return "ясно";
+    case 1:  return "малооблачно";
+    case 2:  return "переменная облачность";
+    case 3:  return "пасмурно";
+    case 45: case 48: return "туман";
+    case 51: case 53: case 55: return "морось";
+    case 56: case 57: return "ледяная морось";
+    case 61: return "небольшой дождь";
+    case 63: return "дождь";
+    case 65: return "сильный дождь";
+    case 66: case 67: return "ледяной дождь";
+    case 71: return "небольшой снег";
+    case 73: return "снег";
+    case 75: return "сильный снег";
+    case 77: return "снежная крупа";
+    case 80: case 81: return "ливень";
+    case 82: return "сильный ливень";
+    case 85: case 86: return "снегопад";
+    case 95: return "гроза";
+    case 96: case 99: return "гроза с градом";
+    default: return "";
+  }
 }
 
 // код погоды WMO -> иконка
@@ -625,8 +667,10 @@ void handleRoot() {
   h += "<label><input type=text name=city value=\"" + esc(cfg.city) + "\"></label>";
   h += "<span class=s>Найден: " + esc(cfg.place) + "<br>Часовой пояс: " + esc(cfg.tzName) + " (" + esc(cfg.tz) +
        ")<br>По городу определяются температура и часовой пояс. Если нашёлся не тот город, уточни: «Киров, Кировская».</span>";
+  h += String("<label><input type=checkbox name=dateWeather value=1") + (cfg.dateWeather ? " checked" : "") +
+       "> погода в бегущей строке после даты: «Вс, 6 декабря, снег, -5°C»</label>";
   h += String("<label><input type=checkbox name=showTemp value=1") + (cfg.showTemp ? " checked" : "") +
-       "> показывать уличную температуру (на 15–19 и 45–49 секундах)</label>";
+       "> отдельный экран с температурой (на 15–19 и 45–49 секундах)</label>";
   h += String("<label><input type=checkbox name=icons value=1") + (cfg.icons ? " checked" : "") +
        "> с иконкой погоды</label></fieldset>";
 
@@ -655,6 +699,7 @@ void handleSave() {
   int f = server.arg("font").toInt();
   if (f >= 0 && f < FONT_COUNT) cfg.font = f;
   cfg.showTemp = server.hasArg("showTemp");
+  cfg.dateWeather = server.hasArg("dateWeather");
   cfg.flipX = server.hasArg("flipX");
   cfg.flipY = server.hasArg("flipY");
   cfg.brDay = constrain(server.arg("brDay").toInt(), 0, 15);
@@ -772,7 +817,7 @@ void loop() {
   }
 
   // погода: раз в 10 минут, при ошибке — повтор через минуту; не во время бегущей строки
-  bool needWeather = cfg.showTemp || (cfg.nightOn && cfg.nightMode == 1);
+  bool needWeather = cfg.showTemp || cfg.dateWeather || (cfg.nightOn && cfg.nightMode == 1);
   if (mode != M_SCROLL && needWeather && WiFi.status() == WL_CONNECTED &&
       (weatherDue || millis() - lastWeatherTry > (tempValid ? WEATHER_PERIOD : 60000UL))) {
     lastWeatherTry = millis();
@@ -820,9 +865,14 @@ void loop() {
   // дата бегущей строкой на 30-й секунде
   if (t.tm_sec == 30 && lastScrollMin != t.tm_min) {
     lastScrollMin = t.tm_min;
-    char b[64];
-    snprintf(b, sizeof(b), "%s, %d %s", DOW[t.tm_wday], t.tm_mday, MON[t.tm_mon]);
-    startScroll(b, FONTS[cfg.font].cyr);
+    String line = String(DOW[t.tm_wday]) + ", " + t.tm_mday + " " + MON[t.tm_mon];
+    if (cfg.dateWeather && tempValid) {
+      const char* w = weatherWord();
+      if (*w) line += String(", ") + w;
+      startScroll(line + ", ", FONTS[cfg.font].cyr, tempText(true), FONTS[cfg.font].font);
+    } else {
+      startScroll(line, FONTS[cfg.font].cyr);
+    }
     shown = "";
     return;
   }
