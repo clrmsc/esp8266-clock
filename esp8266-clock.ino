@@ -48,6 +48,7 @@
 #define CLK_PIN       D5
 #define CS_PIN        D3
 #define WIDTH         (MAX_DEVICES * 8)
+#define BR_MIN        (-4)   // уровни ниже 0 — программное затемнение
 
 const char* AP_NAME = "Clock-Setup";
 const uint16_t PORTAL_TIMEOUT = 180;   // с; после — перезагрузка и новая попытка
@@ -98,8 +99,8 @@ struct Config {
   bool    showTemp   = true;   // отдельный экран с температурой на 15–19 и 45–49 с
   bool    dateWeather = true;
   uint8_t lang       = 0;      // язык надписей на матрице: 0 — русский, 1 — английский  // погода словами и температура в бегущей строке после даты
-  uint8_t brDay      = 4;    // 0..15
-  uint8_t brNight    = 0;
+  int8_t  brDay      = 4;    // -4..15, ниже 0 — программное затемнение
+  int8_t  brNight    = 0;
   bool    nightOn    = true;
   uint8_t nightMode  = 1;    // 0 — по часам, 1 — по восходу и закату
   bool    icons      = true; // иконка погоды рядом с температурой
@@ -139,7 +140,7 @@ uint8_t cur[WIDTH];                        // что сейчас на матр�
 uint32_t lastWeatherTry = 0;
 bool    weatherDue = true;
 String  lastMsg;
-int     previewBright = -1;     // предпросмотр яркости со страницы настроек
+int     previewBright = 0;     // предпросмотр яркости со страницы настроек
 uint32_t previewUntil = 0;
 String  otaStatus;              // пусто — ещё не проверялось
 bool    otaRequested = false;
@@ -157,7 +158,8 @@ bool    forceRedraw = true;
 int     scrollOff = 0, scrollEnd = 0;
 uint32_t scrollLast = 0;
 int     lastScrollMin = -1;
-int     lastIntensity = -1;
+int     lastIntensity = 99;     // 99 — «ещё не задано»
+volatile bool mxBusy = false;   // идёт передача на матрицу — прерывание затемнения ждёт
 
 const char* DOW[2][7] = {{"Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"},
                          {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}};
@@ -192,8 +194,8 @@ void loadConfig() {
     else if (k == "showTemp")  cfg.showTemp = v.toInt();
     else if (k == "dateWeather") cfg.dateWeather = v.toInt();
     else if (k == "lang")      cfg.lang = constrain(v.toInt(), 0, 1);
-    else if (k == "brDay")     cfg.brDay = constrain(v.toInt(), 0, 15);
-    else if (k == "brNight")   cfg.brNight = constrain(v.toInt(), 0, 15);
+    else if (k == "brDay")     cfg.brDay = constrain(v.toInt(), BR_MIN, 15);
+    else if (k == "brNight")   cfg.brNight = constrain(v.toInt(), BR_MIN, 15);
     else if (k == "nightFrom") cfg.nightFrom = constrain(v.toInt(), 0, 23);
     else if (k == "nightTo")   cfg.nightTo = constrain(v.toInt(), 0, 23);
     else if (k == "flipX")     cfg.flipX = v.toInt();
@@ -209,7 +211,7 @@ void saveConfig() {
            cfg.icons, cfg.anim);
   f.printf("dateWeather=%d\nlang=%u\n", cfg.dateWeather, cfg.lang);
   f.printf("tz=%s\nfont=%u\ncity=%s\nplace=%s\nlat=%.5f\nlon=%.5f\nshowTemp=%d\n"
-           "brDay=%u\nbrNight=%u\nnightFrom=%u\nnightTo=%u\nflipX=%d\nflipY=%d\n",
+           "brDay=%d\nbrNight=%d\nnightFrom=%u\nnightTo=%u\nflipX=%d\nflipY=%d\n",
            cfg.tz, cfg.font, cfg.city, cfg.place, cfg.lat, cfg.lon, cfg.showTemp,
            cfg.brDay, cfg.brNight, cfg.nightFrom, cfg.nightTo, cfg.flipX, cfg.flipY);
   f.close();
@@ -243,7 +245,9 @@ void outCols(const uint8_t* cols) {
     if (cfg.flipY) v = rev8(v);
     mx.setColumn(cfg.flipX ? x : WIDTH - 1 - x, v);   // у MD_MAX72XX столбец 0 — справа
   }
+  mxBusy = true;
   mx.update();
+  mxBusy = false;
   memcpy(cur, cols, WIDTH);
 }
 
@@ -380,8 +384,67 @@ void scrollStep() {
   pushWindow(0);
 }
 
+// Программное затемнение ниже уровня 0: прерывание таймера то гасит матрицу
+// (режим shutdown MAX7219), то включает. Фаза «вкл» ~ один полный проход строк
+// микросхемы, фаза «выкл» в 1/2/3/5 раз длиннее — яркость 1/2, 1/3, 1/4, 1/6 от уровня 0.
+const uint8_t DIM_OFF_MULT[] = {0, 1, 2, 3, 5};
+const uint32_t DIM_ON_TICKS = 1250 * 5;    // 1.25 мс при 5 МГц (80 МГц / 16)
+volatile uint8_t dimLevel = 0;              // 0 — выключено, 1..4
+volatile bool dimLit = true;
+
+#define DIM_NOP() asm volatile("nop; nop; nop; nop; nop; nop; nop; nop;")
+IRAM_ATTR void dimSend(bool on) {
+  GPOC = 1u << CS_PIN;
+  for (uint8_t m = 0; m < MAX_DEVICES; m++) {
+    uint16_t v = 0x0C00 | (on ? 1 : 0);      // регистр Shutdown
+    for (int b = 15; b >= 0; b--) {
+      if (v & (1u << b)) GPOS = 1u << DATA_PIN; else GPOC = 1u << DATA_PIN;
+      DIM_NOP();
+      GPOS = 1u << CLK_PIN;
+      DIM_NOP();
+      GPOC = 1u << CLK_PIN;
+    }
+  }
+  DIM_NOP();
+  GPOS = 1u << CS_PIN;                       // фронт LOAD
+}
+
+IRAM_ATTR void dimIsr() {
+  uint8_t lvl = dimLevel;
+  if (!lvl) return;
+  if (mxBusy) { timer1_write(50 * 5); return; }   // основной код шлёт данные — повторим через 50 мкс
+  dimLit = !dimLit;
+  dimSend(dimLit);
+  timer1_write(dimLit ? DIM_ON_TICKS : DIM_ON_TICKS * DIM_OFF_MULT[lvl]);
+}
+
+void dimSet(uint8_t lvl) {
+  if (lvl == dimLevel) return;
+  if (!lvl) {
+    timer1_disable();
+    dimLevel = 0;
+    dimLit = true;
+    mxBusy = true;
+    mx.control(MD_MAX72XX::SHUTDOWN, MD_MAX72XX::OFF);
+    mxBusy = false;
+  } else if (!dimLevel) {
+    dimLevel = lvl;
+    dimLit = true;
+    timer1_attachInterrupt(dimIsr);
+    timer1_enable(TIM_DIV16, TIM_EDGE, TIM_SINGLE);
+    timer1_write(DIM_ON_TICKS);
+  } else {
+    dimLevel = lvl;
+  }
+}
+
 void setIntensity(int v) {
-  if (v != lastIntensity) { mx.control(MD_MAX72XX::INTENSITY, v); lastIntensity = v; }
+  if (v == lastIntensity) return;
+  lastIntensity = v;
+  mxBusy = true;
+  mx.control(MD_MAX72XX::INTENSITY, v < 0 ? 0 : v);
+  mxBusy = false;
+  dimSet(v < 0 ? -v : 0);
 }
 
 // ================= сеть: погода =================
@@ -656,7 +719,7 @@ String esc(const String& s) {
 
 String rangeInput(const char* name, const __FlashStringHelper* label, int v) {
   return String("<label>") + label + ": <b id=" + name + "V>" + v + "</b><br><input type=range style='width:100%' name=" +
-         name + " min=0 max=15 value=" + v + "></label>";
+         name + " min=" + BR_MIN + " max=15 value=" + v + "></label>";
 }
 
 String numInput(const char* name, int v, int mn, int mx) {
@@ -743,6 +806,8 @@ void handleRoot() {
   h += String("<label><input type=checkbox name=nightOn value=1") + (cfg.nightOn ? " checked" : "") + "> " +
        T("отдельная ночная яркость", "separate night brightness") + "</label>";
   h += rangeInput("brNight", T("Ночью", "Night"), cfg.brNight);
+  h += String("<small>") + T("Значения ниже 0 — программное затемнение, возможно лёгкое мерцание.",
+                           "Values below 0 use software dimming and may flicker slightly.") + "</small>";
   h += String("<label><input type=radio name=nightMode value=1") + (cfg.nightMode == 1 ? " checked" : "") + "> " +
        T("ночь — от заката до восхода", "night is from sunset to sunrise") +
        (sunriseMin >= 0 ? String(T(" (сегодня восход ", " (today sunrise ")) + hhmm(sunriseMin) + T(", закат ", ", sunset ") +
@@ -783,8 +848,8 @@ void handleSave() {
   cfg.dateWeather = server.hasArg("dateWeather");
   cfg.flipX = server.hasArg("flipX");
   cfg.flipY = server.hasArg("flipY");
-  cfg.brDay = constrain(server.arg("brDay").toInt(), 0, 15);
-  cfg.brNight = constrain(server.arg("brNight").toInt(), 0, 15);
+  cfg.brDay = constrain(server.arg("brDay").toInt(), BR_MIN, 15);
+  cfg.brNight = constrain(server.arg("brNight").toInt(), BR_MIN, 15);
   cfg.nightFrom = constrain(server.arg("nightFrom").toInt(), 0, 23);
   cfg.nightTo = constrain(server.arg("nightTo").toInt(), 0, 23);
 
@@ -810,13 +875,13 @@ void handleSave() {
   }
   saveConfig();
   forceRedraw = true;
-  lastIntensity = -1;
+  lastIntensity = 99;
   server.sendHeader("Location", "/");
   server.send(303);
 }
 
 void handleBright() {
-  previewBright = constrain(server.arg("v").toInt(), 0, 15);
+  previewBright = constrain(server.arg("v").toInt(), BR_MIN, 15);
   previewUntil = millis() + 5000;
   setIntensity(previewBright);
   server.send(204);
@@ -877,7 +942,7 @@ void setup() {
   mx.control(MD_MAX72XX::UPDATE, MD_MAX72XX::OFF);   // обновляем матрицу вручную через mx.update()
   LittleFS.begin();
   loadConfig();
-  setIntensity(cfg.brDay);
+  setIntensity(max<int>(cfg.brDay, 0));   // затемнение включаем только из loop, не во время OTA
   Serial.printf("[clock] tz=%s font=%s city=%s\n", cfg.tz, FONTS[cfg.font].name, cfg.city);
 
   connectWiFi();
