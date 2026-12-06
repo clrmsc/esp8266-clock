@@ -1,0 +1,593 @@
+/*
+  Часы на ESP8266 + MAX7219 (4 модуля 8x8, FC-16)
+  - время по NTP (двоеточие не мигает)
+  - уличная температура с Open-Meteo (без ключа), город выбирается в настройках
+  - шрифты из библиотеки U8g2 (только те, что влезают в 8 px высоты), выбор в настройках
+  - дата бегущей строкой раз в минуту, ночная яркость
+
+  Настройки: веб-страница http://clock.local/ (или по IP из лога / роутера).
+
+  Обновления по воздуху: часы раз в сутки (в 04:10) и через минуту после включения
+  смотрят последний релиз https://github.com/clrmsc/esp8266-clock/releases и, если
+  версия новее установленной, сами скачивают firmware.bin и перезагружаются.
+  Релиз собирает GitHub Actions при пуше тега vX.Y.Z.
+
+  Подключение (программный SPI):
+    MAX7219  VCC -> 5V (VIN)
+             GND -> GND
+             DIN -> D7
+             CLK -> D5
+             CS  -> D3 (GPIO0, он же кнопка FLASH)
+
+  Wi-Fi: WiFiManager. Если сохранённая сеть недоступна, часы поднимают точку
+  доступа "Clock-Setup" (на экране "AP") — подключись к ней с телефона.
+
+  Библиотеки: MD_MAX72XX, U8g2, WiFiManager (tzapu).
+  Плата: NodeMCU 1.0, Flash Size 4MB (FS:2MB).
+*/
+
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
+#include <ESP8266HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <WiFiManager.h>
+#include <LittleFS.h>
+#include <time.h>
+#include <MD_MAX72xx.h>
+#include <U8g2lib.h>
+#include <ESP8266httpUpdate.h>
+#include "version.h"
+
+// ---------- железо ----------
+#define HARDWARE_TYPE MD_MAX72XX::FC16_HW
+#define MAX_DEVICES   4
+#define DATA_PIN      D7
+#define CLK_PIN       D5
+#define CS_PIN        D3
+#define WIDTH         (MAX_DEVICES * 8)
+
+const char* AP_NAME = "Clock-Setup";
+const uint16_t PORTAL_TIMEOUT = 180;   // с; после — перезагрузка и новая попытка
+const char* HOSTNAME = "clock";        // http://clock.local/
+const char* NTP1 = "pool.ntp.org";
+const char* NTP2 = "time.google.com";
+const uint32_t WEATHER_PERIOD = 10UL * 60 * 1000;   // как часто обновлять температуру
+const uint16_t SCROLL_STEP_MS = 35;
+const char* GH_REPO = "clrmsc/esp8266-clock";
+const uint8_t OTA_HOUR = 4, OTA_MIN = 10;          // ежедневная проверка обновлений
+
+// ---------- шрифты U8g2, которые влезают в 8 px ----------
+struct FontItem { const char* name; const uint8_t* font; };
+const FontItem FONTS[] = {
+  {"5x7",                 u8g2_font_5x7_tf},
+  {"5x8",                 u8g2_font_5x8_tf},
+  {"4x6",                 u8g2_font_4x6_tf},
+  {"tom_thumb_4x6",       u8g2_font_tom_thumb_4x6_tf},
+  {"6x10",                u8g2_font_6x10_tf},
+  {"6x12",                u8g2_font_6x12_tf},
+  {"t0_11",               u8g2_font_t0_11_tf},
+  {"t0_11b (жирный)",     u8g2_font_t0_11b_tf},
+  {"t0_12",               u8g2_font_t0_12_tf},
+  {"t0_12b (жирный)",     u8g2_font_t0_12b_tf},
+  {"profont10",           u8g2_font_profont10_tf},
+  {"profont11",           u8g2_font_profont11_tf},
+  {"profont12",           u8g2_font_profont12_tf},
+  {"synchronizer_nbp",    u8g2_font_synchronizer_nbp_tf},
+  {"smolfont",            u8g2_font_smolfont_tf},
+  {"NokiaSmallPlain",     u8g2_font_NokiaSmallPlain_tf},
+  {"boutique_bitmap_7x7", u8g2_font_boutique_bitmap_7x7_tf},
+  {"courR08",             u8g2_font_courR08_tf},
+  {"trixel_square",       u8g2_font_trixel_square_tf},
+  {"helvR08",             u8g2_font_helvR08_tf},
+  {"helvB08 (жирный)",    u8g2_font_helvB08_tf},
+};
+const uint8_t FONT_COUNT = sizeof(FONTS) / sizeof(FONTS[0]);
+
+// ---------- настройки (хранятся в LittleFS /config.txt) ----------
+struct Config {
+  char    tz[48]     = "MSK-3";
+  uint8_t font       = 0;
+  char    city[48]   = "Москва";
+  char    place[96]  = "Москва, Россия";
+  float   lat        = 55.7522;
+  float   lon        = 37.6156;
+  bool    showTemp   = true;
+  uint8_t brDay      = 4;    // 0..15
+  uint8_t brNight    = 0;
+  uint8_t nightFrom  = 22;
+  uint8_t nightTo    = 7;
+  bool    flipX      = false;
+  bool    flipY      = false;
+} cfg;
+const char* CFG_FILE = "/config.txt";
+
+// ---------- глобальные ----------
+MD_MAX72XX mx(HARDWARE_TYPE, DATA_PIN, CLK_PIN, CS_PIN, MAX_DEVICES);
+
+// U8g2 используется только как растеризатор шрифтов: рисуем в буфер 128x32
+// (формат «вертикальные байты», бит 0 — верхняя строка) и переносим первые 8 строк на матрицу.
+class U8G2_FB : public U8G2 {
+ public:
+  U8G2_FB() { u8g2_Setup_ssd1306_128x32_univision_f(&u8g2, U8G2_R0, u8x8_byte_empty, u8x8_dummy_cb); }
+};
+U8G2_FB fb;
+const int FB_W = 128;
+
+ESP8266WebServer server(80);
+
+float   tempC = 0;
+bool    tempValid = false;
+time_t  tempTime = 0;
+uint32_t lastWeatherTry = 0;
+bool    weatherDue = true;
+String  lastMsg;
+String  otaStatus = "ещё не проверялось";
+bool    otaRequested = false;
+bool    otaBootCheckDone = false;
+int     otaLastDay = -1;
+
+enum Mode { M_TIME, M_TEMP, M_SCROLL };
+Mode    mode = M_TIME;
+String  shown;              // что сейчас на экране (чтобы не перерисовывать зря)
+bool    forceRedraw = true;
+int     scrollOff = 0, scrollEnd = 0;
+uint32_t scrollLast = 0;
+int     lastScrollMin = -1;
+int     lastIntensity = -1;
+
+const char* DOW[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+const char* MON[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+
+// ================= конфиг =================
+void loadConfig() {
+  File f = LittleFS.open(CFG_FILE, "r");
+  if (!f) return;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    int eq = line.indexOf('=');
+    if (eq < 1) continue;
+    String k = line.substring(0, eq), v = line.substring(eq + 1);
+    if      (k == "tz")        strlcpy(cfg.tz, v.c_str(), sizeof(cfg.tz));
+    else if (k == "font")      cfg.font = constrain(v.toInt(), 0, FONT_COUNT - 1);
+    else if (k == "city")      strlcpy(cfg.city, v.c_str(), sizeof(cfg.city));
+    else if (k == "place")     strlcpy(cfg.place, v.c_str(), sizeof(cfg.place));
+    else if (k == "lat")       cfg.lat = v.toFloat();
+    else if (k == "lon")       cfg.lon = v.toFloat();
+    else if (k == "showTemp")  cfg.showTemp = v.toInt();
+    else if (k == "brDay")     cfg.brDay = constrain(v.toInt(), 0, 15);
+    else if (k == "brNight")   cfg.brNight = constrain(v.toInt(), 0, 15);
+    else if (k == "nightFrom") cfg.nightFrom = constrain(v.toInt(), 0, 23);
+    else if (k == "nightTo")   cfg.nightTo = constrain(v.toInt(), 0, 23);
+    else if (k == "flipX")     cfg.flipX = v.toInt();
+    else if (k == "flipY")     cfg.flipY = v.toInt();
+  }
+  f.close();
+}
+
+void saveConfig() {
+  File f = LittleFS.open(CFG_FILE, "w");
+  if (!f) { Serial.println(F("[clock] config save failed")); return; }
+  f.printf("tz=%s\nfont=%u\ncity=%s\nplace=%s\nlat=%.5f\nlon=%.5f\nshowTemp=%d\n"
+           "brDay=%u\nbrNight=%u\nnightFrom=%u\nnightTo=%u\nflipX=%d\nflipY=%d\n",
+           cfg.tz, cfg.font, cfg.city, cfg.place, cfg.lat, cfg.lon, cfg.showTemp,
+           cfg.brDay, cfg.brNight, cfg.nightFrom, cfg.nightTo, cfg.flipX, cfg.flipY);
+  f.close();
+}
+
+// ================= вывод на матрицу =================
+uint8_t rev8(uint8_t b) {
+  b = (b & 0xF0) >> 4 | (b & 0x0F) << 4;
+  b = (b & 0xCC) >> 2 | (b & 0x33) << 2;
+  b = (b & 0xAA) >> 1 | (b & 0x55) << 1;
+  return b;
+}
+
+// показать на матрице окно буфера, начиная со столбца off
+void pushWindow(int off) {
+  const uint8_t* buf = fb.getBufferPtr();
+  for (int x = 0; x < WIDTH; x++) {
+    int i = off + x;
+    uint8_t v = (i >= 0 && i < FB_W) ? buf[i] : 0;
+    if (cfg.flipY) v = rev8(v);
+    mx.setColumn(cfg.flipX ? x : WIDTH - 1 - x, v);   // у MD_MAX72XX столбец 0 — справа
+  }
+  mx.update();
+}
+
+int baselineY() {
+  int asc = fb.getAscent();
+  if (asc > 8) asc = 8;
+  return (8 - asc) / 2 + asc;     // цифры по центру по вертикали
+}
+
+void showCentered(const String& s) {
+  fb.clearBuffer();
+  fb.setFont(FONTS[cfg.font].font);
+  int w = fb.getUTF8Width(s.c_str());
+  int x = (WIDTH - w) / 2;
+  if (x < 0) x = 0;
+  fb.drawUTF8(x, baselineY(), s.c_str());
+  pushWindow(0);
+}
+
+void startScroll(const String& s) {
+  fb.clearBuffer();
+  fb.setFont(FONTS[cfg.font].font);
+  int w = fb.getUTF8Width(s.c_str());
+  if (w > FB_W - WIDTH) w = FB_W - WIDTH;
+  fb.drawUTF8(WIDTH, baselineY(), s.c_str());   // текст начинается сразу за правым краем
+  scrollOff = 0;
+  scrollEnd = WIDTH + w;
+  scrollLast = 0;
+  mode = M_SCROLL;
+}
+
+void setIntensity(int v) {
+  if (v != lastIntensity) { mx.control(MD_MAX72XX::INTENSITY, v); lastIntensity = v; }
+}
+
+// ================= сеть: погода =================
+String httpsGet(const String& url) {
+  WiFiClientSecure client;
+  client.setInsecure();                    // без проверки сертификата — для погоды достаточно
+  HTTPClient http;
+  http.setTimeout(6000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);   // github.com отдаёт релизы через редирект
+  String body;
+  if (http.begin(client, url)) {
+    int code = http.GET();
+    if (code == 200) body = http.getString();
+    Serial.printf("[clock] GET %d heap=%u %s\n", code, ESP.getFreeHeap(), url.c_str());
+    http.end();
+  }
+  return body;
+}
+
+String urlEncode(const char* s) {
+  String r;
+  const char* hex = "0123456789ABCDEF";
+  for (; *s; s++) {
+    uint8_t c = *s;
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') r += (char)c;
+    else { r += '%'; r += hex[c >> 4]; r += hex[c & 15]; }
+  }
+  return r;
+}
+
+bool jsonNum(const String& s, const char* key, int from, float& out) {
+  String k = String('"') + key + "\":";
+  int i = s.indexOf(k, from);
+  if (i < 0) return false;
+  out = s.substring(i + k.length(), i + k.length() + 16).toFloat();
+  return true;
+}
+
+String jsonStr(const String& s, const char* key, int from) {
+  String k = String('"') + key + "\":\"";
+  int i = s.indexOf(k, from);
+  if (i < 0) return "";
+  int a = i + k.length(), b = s.indexOf('"', a);
+  return b > a ? s.substring(a, b) : "";
+}
+
+// город -> координаты (Open-Meteo Geocoding)
+bool geocode(const char* city) {
+  String body = httpsGet(String("https://geocoding-api.open-meteo.com/v1/search?count=1&language=ru&format=json&name=") +
+                         urlEncode(city));
+  int r = body.indexOf("\"results\"");
+  if (r < 0) return false;
+  float lat, lon;
+  if (!jsonNum(body, "latitude", r, lat) || !jsonNum(body, "longitude", r, lon)) return false;
+  String name = jsonStr(body, "name", r), country = jsonStr(body, "country", r), adm = jsonStr(body, "admin1", r);
+  String place = name;
+  if (adm.length() && adm != name) place += ", " + adm;
+  if (country.length()) place += ", " + country;
+  cfg.lat = lat;
+  cfg.lon = lon;
+  strlcpy(cfg.place, place.c_str(), sizeof(cfg.place));
+  Serial.printf("[clock] geocode '%s' -> %s (%.4f, %.4f)\n", city, cfg.place, lat, lon);
+  return true;
+}
+
+bool fetchWeather() {
+  char url[160];
+  snprintf(url, sizeof(url),
+           "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m",
+           cfg.lat, cfg.lon);
+  String body = httpsGet(url);
+  int c = body.indexOf("\"current\":{");
+  float t;
+  if (c < 0 || !jsonNum(body, "temperature_2m", c, t)) return false;
+  tempC = t;
+  tempValid = true;
+  tempTime = time(nullptr);
+  Serial.printf("[clock] temp %.1f C\n", t);
+  return true;
+}
+
+String tempText() {
+  int t = (int)lroundf(tempC);
+  char b[16];
+  if (t > 0) snprintf(b, sizeof(b), "+%d°C", t);
+  else       snprintf(b, sizeof(b), "%d°C", t);
+  return b;
+}
+
+// ================= обновление из GitHub Releases =================
+void otaProgress(int cur, int total) {
+  static int lastPct = -1;
+  int pct = total > 0 ? (int)((int64_t)cur * 100 / total) : 0;
+  if (pct != lastPct) { lastPct = pct; showCentered(String(pct) + "%"); }
+}
+
+void checkUpdate(bool manual) {
+  String base = String("https://github.com/") + GH_REPO + "/releases/latest/download/";
+  String latest = httpsGet(base + "version.txt");
+  latest.trim();
+  if (!latest.length() || latest.length() > 32) { otaStatus = "не удалось проверить (нет связи с GitHub)"; return; }
+  if (latest == FW_VERSION) { otaStatus = "установлена последняя версия " + latest; return; }
+  if (!manual && strcmp(FW_VERSION, "dev") == 0) {
+    otaStatus = "dev-сборка, автообновление выключено; в релизе " + latest;
+    return;
+  }
+  Serial.printf("[clock] OTA %s -> %s\n", FW_VERSION, latest.c_str());
+  showCentered("UPD");
+  server.stop();                           // освобождаем память под TLS-загрузку
+  WiFiClientSecure client;
+  client.setInsecure();
+  ESPhttpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  ESPhttpUpdate.rebootOnUpdate(true);
+  ESPhttpUpdate.onProgress(otaProgress);
+  t_httpUpdate_return r = ESPhttpUpdate.update(client, base + "firmware.bin");
+  // сюда попадаем только при ошибке или если обновлять нечего
+  otaStatus = "ошибка обновления до " + latest + ": " + ESPhttpUpdate.getLastErrorString();
+  Serial.printf("[clock] OTA failed (%d): %s\n", (int)r, ESPhttpUpdate.getLastErrorString().c_str());
+  server.begin();
+  forceRedraw = true;
+}
+
+// ================= веб-настройки =================
+String esc(const String& s) {
+  String r;
+  for (char c : s) {
+    if (c == '&') r += "&amp;"; else if (c == '<') r += "&lt;"; else if (c == '>') r += "&gt;";
+    else if (c == '"') r += "&quot;"; else r += c;
+  }
+  return r;
+}
+
+String numInput(const char* name, int v, int mn, int mx) {
+  return String("<input type=number name=") + name + " min=" + mn + " max=" + mx + " value=" + v + ">";
+}
+
+void handleRoot() {
+  String h;
+  h.reserve(6000);
+  h += F("<!doctype html><html lang=ru><head><meta charset=utf-8>"
+         "<meta name=viewport content='width=device-width,initial-scale=1'><title>Часы</title><style>"
+         "body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:16px;background:#f4f4f4;color:#222}"
+         "fieldset{border:1px solid #ccc;border-radius:8px;margin:0 0 14px;background:#fff}"
+         "label{display:block;margin:8px 0}input,select{font-size:16px;padding:6px;box-sizing:border-box}"
+         "input[type=text],select{width:100%}input[type=number]{width:70px}"
+         "button{font-size:17px;padding:10px 18px;border:0;border-radius:8px;background:#2563eb;color:#fff}"
+         ".msg{padding:10px;border-radius:8px;background:#fff3cd;margin-bottom:12px}.s{color:#666;font-size:14px}"
+         "</style></head><body><h2>Часы</h2>");
+  if (lastMsg.length()) { h += "<div class=msg>" + esc(lastMsg) + "</div>"; lastMsg = ""; }
+
+  h += "<p class=s>";
+  if (tempValid) {
+    struct tm lt;
+    localtime_r(&tempTime, &lt);
+    char tb[8];
+    strftime(tb, sizeof(tb), "%H:%M", &lt);
+    h += "Сейчас " + esc(tempText()) + " (" + esc(cfg.place) + ", обновлено в " + tb + ")";
+  } else {
+    h += "Температура ещё не получена";
+  }
+  h += "<br>IP " + WiFi.localIP().toString() + ", Wi-Fi " + esc(WiFi.SSID()) + "</p>";
+  h += String("<p class=s>Прошивка ") + FW_VERSION + ". Обновления: " + esc(otaStatus) +
+       "<form method=post action=/ota style='margin:0 0 14px'><button type=submit>Проверить обновления</button></form></p>";
+
+  h += F("<form method=post action=/save>");
+  h += F("<fieldset><legend>Шрифт (U8g2)</legend><label><select name=font>");
+  for (uint8_t i = 0; i < FONT_COUNT; i++) {
+    h += "<option value=" + String(i) + (i == cfg.font ? " selected>" : ">") + esc(FONTS[i].name) + "</option>";
+  }
+  h += F("</select></label><span class=s>Только шрифты высотой до 8 пикселей. Применяется сразу после сохранения.</span></fieldset>");
+
+  h += F("<fieldset><legend>Уличная температура</legend>");
+  h += String("<label><input type=checkbox name=showTemp value=1") + (cfg.showTemp ? " checked" : "") +
+       "> показывать на 15–19 и 45–49 секундах</label>";
+  h += "<label>Город<br><input type=text name=city value=\"" + esc(cfg.city) + "\"></label>";
+  h += "<span class=s>Найден: " + esc(cfg.place) + "</span></fieldset>";
+
+  h += F("<fieldset><legend>Яркость</legend>");
+  h += "<label>Днём " + numInput("brDay", cfg.brDay, 0, 15) + " ночью " + numInput("brNight", cfg.brNight, 0, 15) + " (0–15)</label>";
+  h += "<label>Ночь с " + numInput("nightFrom", cfg.nightFrom, 0, 23) + " до " + numInput("nightTo", cfg.nightTo, 0, 23) + " ч</label>";
+  h += F("</fieldset>");
+
+  h += F("<fieldset><legend>Прочее</legend>");
+  h += "<label>Часовой пояс (POSIX TZ)<br><input type=text name=tz value=\"" + esc(cfg.tz) + "\"></label>";
+  h += F("<span class=s>MSK-3 — Москва, &lt;+05&gt;-5 — Екатеринбург, &lt;+07&gt;-7 — Новосибирск, EET-2EEST,M3.5.0/3,M10.5.0/4 — Рига/Киев</span>");
+  h += String("<label><input type=checkbox name=flipX value=1") + (cfg.flipX ? " checked" : "") + "> отразить по горизонтали</label>";
+  h += String("<label><input type=checkbox name=flipY value=1") + (cfg.flipY ? " checked" : "") + "> отразить по вертикали</label>";
+  h += F("</fieldset><button type=submit>Сохранить</button></form></body></html>");
+  server.send(200, "text/html; charset=utf-8", h);
+}
+
+void handleSave() {
+  int f = server.arg("font").toInt();
+  if (f >= 0 && f < FONT_COUNT) cfg.font = f;
+  cfg.showTemp = server.hasArg("showTemp");
+  cfg.flipX = server.hasArg("flipX");
+  cfg.flipY = server.hasArg("flipY");
+  cfg.brDay = constrain(server.arg("brDay").toInt(), 0, 15);
+  cfg.brNight = constrain(server.arg("brNight").toInt(), 0, 15);
+  cfg.nightFrom = constrain(server.arg("nightFrom").toInt(), 0, 23);
+  cfg.nightTo = constrain(server.arg("nightTo").toInt(), 0, 23);
+
+  String tz = server.arg("tz");
+  tz.trim();
+  if (tz.length() && tz != cfg.tz) {
+    strlcpy(cfg.tz, tz.c_str(), sizeof(cfg.tz));
+    configTime(cfg.tz, NTP1, NTP2);
+  }
+
+  String city = server.arg("city");
+  city.trim();
+  lastMsg = "Сохранено";
+  if (city.length() && city != cfg.city) {
+    if (geocode(city.c_str())) {
+      strlcpy(cfg.city, city.c_str(), sizeof(cfg.city));
+      tempValid = false;
+      weatherDue = true;
+    } else {
+      lastMsg = "Город «" + city + "» не найден, оставлен прежний";
+    }
+  }
+  saveConfig();
+  forceRedraw = true;
+  lastIntensity = -1;
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleOta() {
+  otaRequested = true;
+  lastMsg = "Проверяю обновления. Если есть новая версия, на часах пойдут проценты, потом они перезагрузятся (около минуты).";
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+// ================= Wi-Fi =================
+void connectWiFi() {
+  WiFiManager wm;
+  WiFi.mode(WIFI_STA);
+  wm.setAPCallback([](WiFiManager*) { showCentered("AP"); });
+  wm.setConnectTimeout(20);
+  wm.setConfigPortalTimeout(PORTAL_TIMEOUT);
+  wm.setTitle("Clock");
+  showCentered("WiFi");
+  if (!wm.autoConnect(AP_NAME)) {     // никто не настроил за PORTAL_TIMEOUT — пробуем заново
+    showCentered("noWiFi");
+    delay(2000);
+    ESP.restart();
+  }
+  showCentered("OK");
+  delay(500);
+}
+
+bool timeValid(const tm& t) { return t.tm_year + 1900 >= 2024; }
+
+// ================= setup / loop =================
+void setup() {
+  Serial.begin(115200);
+  delay(100);
+  Serial.printf("\n[clock] boot, firmware %s\n", FW_VERSION);
+
+  mx.begin();
+  mx.control(MD_MAX72XX::UPDATE, MD_MAX72XX::OFF);   // обновляем матрицу вручную через mx.update()
+  LittleFS.begin();
+  loadConfig();
+  setIntensity(cfg.brDay);
+  Serial.printf("[clock] tz=%s font=%s city=%s\n", cfg.tz, FONTS[cfg.font].name, cfg.city);
+
+  connectWiFi();
+  Serial.printf("[clock] wifi ssid=%s ip=%s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
+  WiFi.setAutoReconnect(true);
+  configTime(cfg.tz, NTP1, NTP2);
+
+  if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/save", HTTP_POST, handleSave);
+  server.on("/ota", HTTP_POST, handleOta);
+  server.begin();
+  Serial.printf("[clock] settings: http://%s.local/ or http://%s/\n", HOSTNAME, WiFi.localIP().toString().c_str());
+}
+
+void loop() {
+  server.handleClient();
+  MDNS.update();
+
+  time_t now = time(nullptr);
+  tm t;
+  localtime_r(&now, &t);
+
+  static uint32_t lastLog = 0;
+  if (millis() - lastLog > 30000) {
+    lastLog = millis();
+    Serial.printf("[clock] %04d-%02d-%02d %02d:%02d:%02d wifi=%d temp=%s heap=%u\n", t.tm_year + 1900, t.tm_mon + 1,
+                  t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, WiFi.status() == WL_CONNECTED,
+                  tempValid ? String(tempC, 1).c_str() : "-", ESP.getFreeHeap());
+  }
+
+  if (!timeValid(t)) {
+    if (shown != "--:--") { shown = "--:--"; showCentered(shown); }
+    return;
+  }
+
+  // погода: раз в 10 минут, при ошибке — повтор через минуту; не во время бегущей строки
+  if (mode != M_SCROLL && cfg.showTemp && WiFi.status() == WL_CONNECTED &&
+      (weatherDue || millis() - lastWeatherTry > (tempValid ? WEATHER_PERIOD : 60000UL))) {
+    lastWeatherTry = millis();
+    weatherDue = false;
+    fetchWeather();
+  }
+
+  // обновления: по кнопке, через минуту после старта и раз в сутки
+  if (mode != M_SCROLL && WiFi.status() == WL_CONNECTED) {
+    if (otaRequested) {
+      otaRequested = false;
+      checkUpdate(true);
+    } else if (!otaBootCheckDone && millis() > 60000) {
+      otaBootCheckDone = true;
+      checkUpdate(false);
+    } else if (t.tm_hour == OTA_HOUR && t.tm_min == OTA_MIN && otaLastDay != t.tm_yday) {
+      otaLastDay = t.tm_yday;
+      checkUpdate(false);
+    }
+  }
+
+  bool night = (cfg.nightFrom > cfg.nightTo) ? (t.tm_hour >= cfg.nightFrom || t.tm_hour < cfg.nightTo)
+                                             : (t.tm_hour >= cfg.nightFrom && t.tm_hour < cfg.nightTo);
+  setIntensity(night ? cfg.brNight : cfg.brDay);
+
+  if (mode == M_SCROLL) {
+    if (millis() - scrollLast >= SCROLL_STEP_MS) {
+      scrollLast = millis();
+      pushWindow(scrollOff);
+      if (++scrollOff > scrollEnd) { mode = M_TIME; forceRedraw = true; }
+    }
+    return;
+  }
+
+  // дата бегущей строкой на 30-й секунде
+  if (t.tm_sec == 30 && lastScrollMin != t.tm_min) {
+    lastScrollMin = t.tm_min;
+    char b[32];
+    snprintf(b, sizeof(b), "%s %d %s", DOW[t.tm_wday], t.tm_mday, MON[t.tm_mon]);
+    startScroll(b);
+    shown = "";
+    return;
+  }
+
+  String want;
+  bool tempSlot = (t.tm_sec >= 15 && t.tm_sec < 20) || (t.tm_sec >= 45 && t.tm_sec < 50);
+  if (cfg.showTemp && tempValid && tempSlot) {
+    mode = M_TEMP;
+    want = tempText();
+  } else {
+    mode = M_TIME;
+    char b[8];
+    snprintf(b, sizeof(b), "%02d:%02d", t.tm_hour, t.tm_min);
+    want = b;
+  }
+  if (forceRedraw || want != shown) {
+    forceRedraw = false;
+    shown = want;
+    showCentered(want);
+  }
+}
