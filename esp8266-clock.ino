@@ -137,7 +137,7 @@ bool    weatherDue = true;
 String  lastMsg;
 int     previewBright = -1;     // предпросмотр яркости со страницы настроек
 uint32_t previewUntil = 0;
-String  otaStatus = "ещё не проверялось";
+String  otaStatus;              // пусто — ещё не проверялось
 bool    otaRequested = false;
 bool    otaBootCheckDone = false;
 int     otaLastDay = -1;
@@ -578,7 +578,7 @@ void otaScheduleRetry() {
   otaRetries++;
   otaRetryAt = millis() + OTA_RETRY_MS;
   if (!otaRetryAt) otaRetryAt = 1;
-  otaStatus += ", повтор через 30 минут";
+  otaStatus += T(", повтор через 30 минут", ", retrying in 30 minutes");
 }
 
 void checkUpdate(bool manual) {
@@ -587,14 +587,14 @@ void checkUpdate(bool manual) {
   String latest = httpsGet(base + "version.txt");
   latest.trim();
   if (!latest.length() || latest.length() > 32) {
-    otaStatus = "не удалось проверить (нет связи с GitHub)";
+    otaStatus = T("не удалось проверить (нет связи с GitHub)", "check failed (can't reach GitHub)");
     otaScheduleRetry();
     return;
   }
   otaRetries = 0;
-  if (latest == FW_VERSION) { otaStatus = "установлена последняя версия " + latest; return; }
+  if (latest == FW_VERSION) { otaStatus = String(T("установлена последняя версия ", "up to date, ")) + latest; return; }
   if (!manual && strcmp(FW_VERSION, "dev") == 0) {
-    otaStatus = "dev-сборка, автообновление выключено; в релизе " + latest;
+    otaStatus = String(T("dev-сборка, автообновление выключено; в релизе ", "dev build, auto-update off; latest release ")) + latest;
     return;
   }
   Serial.printf("[clock] OTA %s -> %s\n", FW_VERSION, latest.c_str());
@@ -607,7 +607,7 @@ void checkUpdate(bool manual) {
   ESPhttpUpdate.onProgress(otaProgress);
   t_httpUpdate_return r = ESPhttpUpdate.update(client, base + "firmware.bin");
   // сюда попадаем только при ошибке или если обновлять нечего
-  otaStatus = "ошибка обновления до " + latest + ": " + ESPhttpUpdate.getLastErrorString();
+  otaStatus = String(T("ошибка обновления до ", "update to ")) + latest + T(": ", " failed: ") + ESPhttpUpdate.getLastErrorString();
   Serial.printf("[clock] OTA failed (%d): %s\n", (int)r, ESPhttpUpdate.getLastErrorString().c_str());
   otaScheduleRetry();
   server.begin();
@@ -633,18 +633,27 @@ String numInput(const char* name, int v, int mn, int mx) {
   return String("<input type=number name=") + name + " min=" + mn + " max=" + mx + " value=" + v + ">";
 }
 
+// выбор текста по языку настроек (страница и сообщения)
+const char* T(const char* ru, const char* en) { return cfg.lang ? en : ru; }
+
 void handleRoot() {
   String h;
-  h.reserve(6000);
-  h += F("<!doctype html><html lang=ru><head><meta charset=utf-8>"
-         "<meta name=viewport content='width=device-width,initial-scale=1'><title>Часы</title><style>"
-         "body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:16px;background:#f4f4f4;color:#222}"
-         "fieldset{border:1px solid #ccc;border-radius:8px;margin:0 0 14px;background:#fff}"
-         "label{display:block;margin:8px 0}input,select{font-size:16px;padding:6px;box-sizing:border-box}"
-         "input[type=text],select{width:100%}input[type=number]{width:70px}"
-         "button{font-size:17px;padding:10px 18px;border:0;border-radius:8px;background:#2563eb;color:#fff}"
-         ".msg{padding:10px;border-radius:8px;background:#fff3cd;margin-bottom:12px}.s{color:#666;font-size:14px}"
-         "</style></head><body><h2>Часы</h2>");
+  h.reserve(7000);
+  h += String("<!doctype html><html lang=") + T("ru", "en") + "><head><meta charset=utf-8>"
+       "<meta name=viewport content='width=device-width,initial-scale=1'><title>" + T("Часы", "Clock") + "</title><style>"
+       "body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:16px;background:#f4f4f4;color:#222}"
+       "fieldset{border:1px solid #ccc;border-radius:8px;margin:0 0 14px;background:#fff}"
+       "label{display:block;margin:8px 0}input,select{font-size:16px;padding:6px;box-sizing:border-box}"
+       "input[type=text],select{width:100%}input[type=number]{width:70px}"
+       "button{font-size:17px;padding:10px 18px;border:0;border-radius:8px;background:#2563eb;color:#fff}"
+       ".msg{padding:10px;border-radius:8px;background:#fff3cd;margin-bottom:12px}.s{color:#666;font-size:14px}"
+       ".top{display:flex;align-items:center;justify-content:space-between;gap:12px}.top select{width:auto}"
+       "</style></head><body>";
+  // язык — в самом верху, меняется сразу
+  h += String("<div class=top><h2>") + T("Часы", "Clock") + "</h2><select aria-label='Language' "
+       "onchange=\"fetch('/lang?v='+this.value,{method:'POST'}).then(function(){location.reload()})\">"
+       "<option value=0" + (cfg.lang == 0 ? " selected" : "") + ">Русский</option>"
+       "<option value=1" + (cfg.lang == 1 ? " selected" : "") + ">English</option></select></div>";
   if (lastMsg.length()) { h += "<div class=msg>" + esc(lastMsg) + "</div>"; lastMsg = ""; }
 
   h += "<p class=s>";
@@ -653,57 +662,83 @@ void handleRoot() {
     localtime_r(&tempTime, &lt);
     char tb[8];
     strftime(tb, sizeof(tb), "%H:%M", &lt);
-    h += "Сейчас " + esc(tempText()) + " (" + esc(cfg.place) + ", обновлено в " + tb + ")";
+    h += String(T("Сейчас ", "Now ")) + esc(tempText()) + " (" + esc(cfg.place) + T(", обновлено в ", ", updated at ") + tb + ")";
   } else {
-    h += "Температура ещё не получена";
+    h += T("Температура ещё не получена", "No temperature yet");
   }
   h += "<br>IP " + WiFi.localIP().toString() + ", Wi-Fi " + esc(WiFi.SSID()) + "</p>";
-  h += String("<p class=s>Прошивка ") + FW_VERSION + ". Обновления: " + esc(otaStatus) +
-       "<form method=post action=/ota style='margin:0 0 14px'><button type=submit>Проверить обновления</button></form></p>";
+  h += String("<p class=s>") + T("Прошивка ", "Firmware ") + FW_VERSION + T(". Обновления: ", ". Updates: ") +
+       esc(otaStatus.length() ? otaStatus : String(T("ещё не проверялось", "not checked yet"))) +
+       "<form method=post action=/ota style='margin:0 0 14px'><button type=submit>" +
+       T("Проверить обновления", "Check for updates") + "</button></form></p>";
 
   h += F("<form method=post action=/save>");
-  h += F("<fieldset><legend>Шрифт (U8g2)</legend><label><select name=font>");
+  h += String("<fieldset><legend>") + T("Шрифт (U8g2)", "Font (U8g2)") + "</legend><label><select name=font>";
   for (uint8_t i = 0; i < FONT_COUNT; i++) {
     h += "<option value=" + String(i) + (i == cfg.font ? " selected>" : ">") + esc(FONTS[i].name) + "</option>";
   }
-  h += F("</select></label><span class=s>Только шрифты высотой до 8 пикселей. Применяется сразу после сохранения.</span>");
-  h += F("<label>Смена цифр<br><select name=anim>");
-  const char* ANIMS[] = {"без анимации", "уезжают вверх", "уезжают вниз", "рассыпаются"};
-  for (uint8_t i = 0; i < 4; i++) h += "<option value=" + String(i) + (i == cfg.anim ? " selected>" : ">") + ANIMS[i] + "</option>";
+  h += String("</select></label><span class=s>") +
+       T("Только шрифты высотой до 8 пикселей. Применяется сразу после сохранения.",
+         "Only fonts up to 8 pixels high. Applied right after saving.") + "</span>";
+  h += String("<label>") + T("Смена цифр", "Digit change") + "<br><select name=anim>";
+  const char* ANIMS_RU[] = {"без анимации", "уезжают вверх", "уезжают вниз", "рассыпаются"};
+  const char* ANIMS_EN[] = {"no animation", "slide up", "slide down", "dissolve"};
+  for (uint8_t i = 0; i < 4; i++)
+    h += "<option value=" + String(i) + (i == cfg.anim ? " selected>" : ">") + T(ANIMS_RU[i], ANIMS_EN[i]) + "</option>";
   h += F("</select></label></fieldset>");
 
-  h += F("<fieldset><legend>Город</legend>");
+  h += String("<fieldset><legend>") + T("Город", "City") + "</legend>";
   h += "<label><input type=text name=city value=\"" + esc(cfg.city) + "\"></label>";
-  h += "<span class=s>Найден: " + esc(cfg.place) + "<br>Часовой пояс: " + esc(cfg.tzName) + " (" + esc(cfg.tz) +
-       ")<br>По городу определяются температура и часовой пояс. Если нашёлся не тот город, уточни: «Киров, Кировская».</span>";
-  h += String("<label><input type=checkbox name=dateWeather value=1") + (cfg.dateWeather ? " checked" : "") +
-       "> погода в бегущей строке после даты: «Вс, 6 декабря, снег, -5°C»</label>";
-  h += String("<label><input type=checkbox name=showTemp value=1") + (cfg.showTemp ? " checked" : "") +
-       "> отдельный экран с температурой (на 15–19 и 45–49 секундах)</label>";
-  h += String("<label><input type=checkbox name=icons value=1") + (cfg.icons ? " checked" : "") +
-       "> с иконкой погоды</label></fieldset>";
+  h += String("<span class=s>") + T("Найден: ", "Found: ") + esc(cfg.place) + "<br>" + T("Часовой пояс: ", "Time zone: ") +
+       esc(cfg.tzName) + " (" + esc(cfg.tz) + ")<br>" +
+       T("По городу определяются температура и часовой пояс. Если нашёлся не тот город, уточни: «Киров, Кировская».",
+         "The city sets both the temperature and the time zone. If the wrong city is found, add the region: “Portland, Oregon”.") +
+       "</span>";
+  h += String("<label><input type=checkbox name=dateWeather value=1") + (cfg.dateWeather ? " checked" : "") + "> " +
+       T("погода в бегущей строке после даты: «Вс, 6 декабря, снег, -5°C»",
+         "weather in the scrolling line after the date: “Sun, 6 Dec, snow, -5°C”") + "</label>";
+  h += String("<label><input type=checkbox name=showTemp value=1") + (cfg.showTemp ? " checked" : "") + "> " +
+       T("отдельный экран с температурой (на 15–19 и 45–49 секундах)",
+         "separate temperature screen (at seconds 15–19 and 45–49)") + "</label>";
+  h += String("<label><input type=checkbox name=icons value=1") + (cfg.icons ? " checked" : "") + "> " +
+       T("с иконкой погоды", "with a weather icon") + "</label></fieldset>";
 
-  h += F("<fieldset><legend>Яркость</legend>");
-  h += rangeInput("brDay", "Днём", cfg.brDay);
-  h += String("<label><input type=checkbox name=nightOn value=1") + (cfg.nightOn ? " checked" : "") + "> отдельная ночная яркость</label>";
-  h += rangeInput("brNight", "Ночью", cfg.brNight);
-  h += String("<label><input type=radio name=nightMode value=1") + (cfg.nightMode == 1 ? " checked" : "") +
-       "> ночь — от заката до восхода" +
-       (sunriseMin >= 0 ? " (сегодня восход " + hhmm(sunriseMin) + ", закат " + hhmm(sunsetMin) + ")" : String("")) + "</label>";
-  h += String("<label><input type=radio name=nightMode value=0") + (cfg.nightMode == 0 ? " checked" : "") + "> ночь по часам: с " +
-       numInput("nightFrom", cfg.nightFrom, 0, 23) + " до " + numInput("nightTo", cfg.nightTo, 0, 23) + " ч</label>";
-  h += F("<span class=s>Пока двигаешь ползунок, часы показывают эту яркость. Сохранить — кнопкой внизу.</span></fieldset>");
+  h += String("<fieldset><legend>") + T("Яркость", "Brightness") + "</legend>";
+  h += rangeInput("brDay", T("Днём", "Day"), cfg.brDay);
+  h += String("<label><input type=checkbox name=nightOn value=1") + (cfg.nightOn ? " checked" : "") + "> " +
+       T("отдельная ночная яркость", "separate night brightness") + "</label>";
+  h += rangeInput("brNight", T("Ночью", "Night"), cfg.brNight);
+  h += String("<label><input type=radio name=nightMode value=1") + (cfg.nightMode == 1 ? " checked" : "") + "> " +
+       T("ночь — от заката до восхода", "night is from sunset to sunrise") +
+       (sunriseMin >= 0 ? String(T(" (сегодня восход ", " (today sunrise ")) + hhmm(sunriseMin) + T(", закат ", ", sunset ") +
+                          hhmm(sunsetMin) + ")" : String("")) + "</label>";
+  h += String("<label><input type=radio name=nightMode value=0") + (cfg.nightMode == 0 ? " checked" : "") + "> " +
+       T("ночь по часам: с ", "night by the clock: from ") + numInput("nightFrom", cfg.nightFrom, 0, 23) +
+       T(" до ", " to ") + numInput("nightTo", cfg.nightTo, 0, 23) + T(" ч", " h") + "</label>";
+  h += String("<span class=s>") + T("Пока двигаешь ползунок, часы показывают эту яркость. Сохранить — кнопкой внизу.",
+                                     "While you move a slider, the clock shows that brightness. Save with the button below.") +
+       "</span></fieldset>";
 
-  h += F("<fieldset><legend>Прочее</legend>");
-  h += String("<label>Язык надписей на часах<br><select name=lang><option value=0") + (cfg.lang == 0 ? " selected" : "") +
-       ">Русский</option><option value=1" + (cfg.lang == 1 ? " selected" : "") + ">English</option></select></label>";
-  h += String("<label><input type=checkbox name=flipX value=1") + (cfg.flipX ? " checked" : "") + "> отразить по горизонтали</label>";
-  h += String("<label><input type=checkbox name=flipY value=1") + (cfg.flipY ? " checked" : "") + "> отразить по вертикали</label>";
-  h += F("</fieldset><button type=submit>Сохранить</button></form>"
-         "<script>document.querySelectorAll('input[type=range]').forEach(function(r){"
-         "var o=document.getElementById(r.name+'V');r.addEventListener('input',function(){o.textContent=r.value;"
-         "fetch('/bright?v='+r.value)})})</script></body></html>");
+  h += String("<fieldset><legend>") + T("Прочее", "Other") + "</legend>";
+  h += String("<label><input type=checkbox name=flipX value=1") + (cfg.flipX ? " checked" : "") + "> " +
+       T("отразить по горизонтали", "mirror horizontally") + "</label>";
+  h += String("<label><input type=checkbox name=flipY value=1") + (cfg.flipY ? " checked" : "") + "> " +
+       T("отразить по вертикали", "mirror vertically") + "</label>";
+  h += String("</fieldset><button type=submit>") + T("Сохранить", "Save") + "</button></form>"
+       "<script>document.querySelectorAll('input[type=range]').forEach(function(r){"
+       "var o=document.getElementById(r.name+'V');r.addEventListener('input',function(){o.textContent=r.value;"
+       "fetch('/bright?v='+r.value)})})</script></body></html>";
   server.send(200, "text/html; charset=utf-8", h);
+}
+
+void handleLang() {
+  uint8_t l = server.arg("v") == "1" ? 1 : 0;
+  if (l != cfg.lang) {
+    cfg.lang = l;
+    saveConfig();
+    forceRedraw = true;
+  }
+  server.send(204);
 }
 
 void handleSave() {
@@ -711,7 +746,6 @@ void handleSave() {
   if (f >= 0 && f < FONT_COUNT) cfg.font = f;
   cfg.showTemp = server.hasArg("showTemp");
   cfg.dateWeather = server.hasArg("dateWeather");
-  cfg.lang = server.arg("lang") == "1" ? 1 : 0;
   cfg.flipX = server.hasArg("flipX");
   cfg.flipY = server.hasArg("flipY");
   cfg.brDay = constrain(server.arg("brDay").toInt(), 0, 15);
@@ -727,7 +761,7 @@ void handleSave() {
 
   String city = server.arg("city");
   city.trim();
-  lastMsg = "Сохранено";
+  lastMsg = T("Сохранено", "Saved");
   if (city.length() && city != cfg.city) {
     String oldTz = cfg.tz;
     if (geocode(city.c_str())) {
@@ -736,7 +770,7 @@ void handleSave() {
       weatherDue = true;
       if (oldTz != cfg.tz) configTime(cfg.tz, NTP1, NTP2);
     } else {
-      lastMsg = "Город «" + city + "» не найден, оставлен прежний";
+      lastMsg = String(T("Город «", "City “")) + city + T("» не найден, оставлен прежний", "” not found, kept the previous one");
     }
   }
   saveConfig();
@@ -755,7 +789,8 @@ void handleBright() {
 
 void handleOta() {
   otaRequested = true;
-  lastMsg = "Проверяю обновления. Если есть новая версия, на часах пойдут проценты, потом они перезагрузятся (около минуты).";
+  lastMsg = T("Проверяю обновления. Если есть новая версия, на часах пойдут проценты, потом они перезагрузятся (около минуты).",
+              "Checking for updates. If there's a new version, the clock shows progress and then restarts (about a minute).");
   server.sendHeader("Location", "/");
   server.send(303);
 }
@@ -803,6 +838,7 @@ void setup() {
   server.on("/save", HTTP_POST, handleSave);
   server.on("/ota", HTTP_POST, handleOta);
   server.on("/bright", HTTP_GET, handleBright);
+  server.on("/lang", HTTP_POST, handleLang);
   server.begin();
   Serial.printf("[clock] settings: http://%s.local/ or http://%s/\n", HOSTNAME, WiFi.localIP().toString().c_str());
 }
