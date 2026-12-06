@@ -38,7 +38,13 @@ arduino-cli upload --fqbn esp8266:esp8266:nodemcuv2:eesz=4M2M -p /dev/cu.usbseri
 git tag v1.1.0 && git push origin v1.1.0
 ```
 
-GitHub Actions соберёт `firmware.bin` и `version.txt` и выложит их в релиз. Часы подхватят его при следующей проверке.
+GitHub Actions соберёт `firmware.bin` и `version.txt` и выложит их в релиз (`.github/workflows/release.yml`). Часы подхватят его при следующей проверке.
+
+Без Actions релиз можно выпустить с компьютера:
+
+```bash
+./release.sh v1.1.0
+```
 
 ## pin-finder
 
