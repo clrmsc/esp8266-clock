@@ -111,6 +111,8 @@ struct Config {
   uint8_t nightTo    = 7;
   bool    flipX      = false;
   bool    flipY      = false;
+  char    monUrl[96] = "";   // сервер мониторинга, например https://clocks.example.com; пусто — выключено
+  char    monKey[33] = "";   // личный ключ, который выдал сервер при первом сигнале
 } cfg;
 const char* CFG_FILE = "/config.txt";
 
@@ -161,6 +163,11 @@ int     scrollOff = 0, scrollEnd = 0;
 uint32_t scrollLast = 0;
 int     lastScrollMin = -1;
 int     lastIntensity = 99;     // 99 — «ещё не задано»
+char    chipId[7];               // заводской номер ESP8266 — постоянный ID часов для мониторинга
+const uint32_t PING_PERIOD = 5UL * 60 * 1000;
+uint32_t lastPing = 0;
+bool    pingDue = true;
+String  monStatus;               // результат последнего сигнала для страницы
 volatile bool mxBusy = false;   // идёт передача на матрицу — прерывание затемнения ждёт
 
 const char* DOW[2][7] = {{"Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"},
@@ -197,6 +204,8 @@ void loadConfig() {
     else if (k == "dateWeather") cfg.dateWeather = v.toInt();
     else if (k == "scroll")    cfg.scroll = v.toInt();
     else if (k == "scrollNight") cfg.scrollNight = v.toInt();
+    else if (k == "monUrl")    strlcpy(cfg.monUrl, v.c_str(), sizeof(cfg.monUrl));
+    else if (k == "monKey")    strlcpy(cfg.monKey, v.c_str(), sizeof(cfg.monKey));
     else if (k == "lang")      cfg.lang = constrain(v.toInt(), 0, 1);
     else if (k == "brDay")     cfg.brDay = constrain(v.toInt(), BR_MIN, 15);
     else if (k == "brNight")   cfg.brNight = constrain(v.toInt(), BR_MIN, 15);
@@ -214,6 +223,7 @@ void saveConfig() {
   f.printf("tzName=%s\nnightOn=%d\nnightMode=%u\nicons=%d\nanim=%u\n", cfg.tzName, cfg.nightOn, cfg.nightMode,
            cfg.icons, cfg.anim);
   f.printf("dateWeather=%d\nlang=%u\nscroll=%d\nscrollNight=%d\n", cfg.dateWeather, cfg.lang, cfg.scroll, cfg.scrollNight);
+  f.printf("monUrl=%s\nmonKey=%s\n", cfg.monUrl, cfg.monKey);
   f.printf("tz=%s\nfont=%u\ncity=%s\nplace=%s\nlat=%.5f\nlon=%.5f\nshowTemp=%d\n"
            "brDay=%d\nbrNight=%d\nnightFrom=%u\nnightTo=%u\nflipX=%d\nflipY=%d\n",
            cfg.tz, cfg.font, cfg.city, cfg.place, cfg.lat, cfg.lon, cfg.showTemp,
@@ -466,6 +476,64 @@ String httpsGet(const String& url) {
     http.end();
   }
   return body;
+}
+
+// ================= мониторинг: сигнал «я жив» =================
+String jsonEsc(const char* s) {
+  String r;
+  for (; *s; s++) {
+    if (*s == '"' || *s == '\\') r += '\\';
+    if ((uint8_t)*s >= 0x20) r += *s;
+  }
+  return r;
+}
+
+void sendPing() {
+  String url = cfg.monUrl;
+  while (url.endsWith("/")) url.remove(url.length() - 1);
+  url += F("/api/ping");
+  String body = String(F("{\"id\":\"")) + chipId + F("\",\"key\":\"") + jsonEsc(cfg.monKey) +
+                F("\",\"ver\":\"" FW_VERSION "\",\"city\":\"") + jsonEsc(cfg.place) +
+                F("\",\"up\":") + (millis() / 1000) + F(",\"rssi\":") + WiFi.RSSI() +
+                F(",\"heap\":") + ESP.getFreeHeap() + F("}");
+  bool tls = url.startsWith(F("https://"));
+  WiFiClientSecure sclient;
+  WiFiClient pclient;
+  if (tls) sclient.setInsecure();
+  HTTPClient http;
+  http.setTimeout(6000);
+  int code = -1;
+  String resp;
+  if (http.begin(tls ? (WiFiClient&)sclient : pclient, url)) {
+    http.addHeader(F("Content-Type"), F("application/json"));
+    code = http.POST(body);
+    if (code == 200) resp = http.getString();
+    http.end();
+  }
+  Serial.printf("[clock] ping %d heap=%u\n", code, ESP.getFreeHeap());
+  struct tm t;
+  time_t now = time(nullptr);
+  localtime_r(&now, &t);
+  char hm[6];
+  snprintf(hm, sizeof(hm), "%02d:%02d", t.tm_hour, t.tm_min);
+  if (code == 200) {
+    monStatus = String(T("на связи, последний сигнал в ", "connected, last ping at ")) + hm;
+    int k = resp.indexOf(F("\"key\":\""));
+    if (k >= 0) {
+      k += 7;
+      int e = resp.indexOf('"', k);
+      String key = resp.substring(k, e);
+      if (e > k && key.length() < sizeof(cfg.monKey) && key != cfg.monKey) {
+        strlcpy(cfg.monKey, key.c_str(), sizeof(cfg.monKey));
+        saveConfig();
+        Serial.println(F("[clock] ping: got new key"));
+      }
+    }
+  } else if (code == 403) {
+    monStatus = String(T("сервер не принял ключ (", "server rejected the key (")) + hm + ")";
+  } else {
+    monStatus = String(T("нет ответа сервера, код ", "no server response, code ")) + code + " (" + hm + ")";
+  }
 }
 
 String urlEncode(const char* s) {
@@ -832,6 +900,13 @@ void handleRoot() {
        T("отразить по горизонтали", "mirror horizontally") + "</label>";
   h += String("<label><input type=checkbox name=flipY value=1") + (cfg.flipY ? " checked" : "") + "> " +
        T("отразить по вертикали", "mirror vertically") + "</label>";
+  h += String(F("</fieldset><fieldset><legend>")) + T("Мониторинг", "Monitoring") + F("</legend><span class=s>ID: <b>") +
+       chipId + "</b><br>" + T("Адрес сервера, куда часы раз в 5 минут сообщают, что работают. Пусто — выключено.",
+                                "Server the clock reports to every 5 minutes. Empty — off.") + F("</span>");
+  h += String(F("<label><input type=text name=monUrl placeholder='https://...' value=\"")) + esc(cfg.monUrl) + F("\"></label>");
+  if (*cfg.monUrl)
+    h += String(F("<span class=s>")) + (monStatus.length() ? monStatus : String(T("ещё не отправлялся", "not sent yet"))) +
+         (*cfg.monKey ? T(", ключ получен", ", key received") : T(", ключа ещё нет", ", no key yet")) + F("</span>");
   h += String("</fieldset><button type=submit>") + T("Сохранить", "Save") + "</button></form>"
        "<script>document.querySelectorAll('input[type=range]').forEach(function(r){"
        "var o=document.getElementById(r.name+'V');r.addEventListener('input',function(){o.textContent=r.value;"
@@ -868,6 +943,15 @@ void handleSave() {
   cfg.icons = server.hasArg("icons");
   cfg.anim = constrain(server.arg("anim").toInt(), 0, 3);
   previewUntil = 0;
+  if (server.hasArg("monUrl")) {
+    String mu = server.arg("monUrl");
+    mu.trim();
+    if (mu != cfg.monUrl) {
+      strlcpy(cfg.monUrl, mu.c_str(), sizeof(cfg.monUrl));
+      monStatus = "";
+      pingDue = true;
+    }
+  }
 
   String city = server.arg("city");
   city.trim();
@@ -946,7 +1030,8 @@ bool timeValid(const tm& t) { return t.tm_year + 1900 >= 2024; }
 void setup() {
   Serial.begin(115200);
   delay(100);
-  Serial.printf("\n[clock] boot, firmware %s\n", FW_VERSION);
+  snprintf(chipId, sizeof(chipId), "%06x", ESP.getChipId());
+  Serial.printf("\n[clock] boot, firmware %s, id %s\n", FW_VERSION, chipId);
 
   mx.begin();
   mx.control(MD_MAX72XX::UPDATE, MD_MAX72XX::OFF);   // обновляем матрицу вручную через mx.update()
@@ -1009,6 +1094,14 @@ void loop() {
     lastWeatherTry = millis();
     weatherDue = false;
     fetchWeather();
+  }
+
+  // мониторинг: раз в 5 минут; не во время бегущей строки и не рядом с её стартом на 30-й секунде
+  if (*cfg.monUrl && mode != M_SCROLL && WiFi.status() == WL_CONNECTED && (t.tm_sec < 25 || t.tm_sec > 35) &&
+      (pingDue || millis() - lastPing > PING_PERIOD)) {
+    lastPing = millis();
+    pingDue = false;
+    sendPing();
   }
 
   // обновления: по кнопке, повтор после сбоя и раз в сутки — через перезагрузку (см. otaRebootForCheck)
