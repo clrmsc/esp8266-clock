@@ -799,9 +799,8 @@ String numInput(const char* name, int v, int mn, int mx) {
 }
 
 
-void handleRoot() {
-  String h;
-  h.reserve(7000);
+// общая шапка страниц: тёмная тема
+void pageHead(String& h) {
   h += F("<!doctype html><html lang=");
   h += T("ru", "en");
   h += F("><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -819,6 +818,12 @@ void handleRoot() {
          ".msg{padding:10px;border-radius:8px;background:#3a3000;color:#ffe9a6;margin-bottom:12px}.s{color:#9a9a9a;font-size:14px}"
          ".top{display:flex;align-items:center;justify-content:space-between;gap:12px}.top select{width:auto}"
          "</style></head><body>");
+}
+
+void handleRoot() {
+  String h;
+  h.reserve(7000);
+  pageHead(h);
   // язык — в самом верху, меняется сразу
   h += String("<div class=top><h2>") + T("Часы", "Clock") + "</h2><select aria-label='Language' "
        "onchange=\"fetch('/lang?v='+this.value,{method:'POST'}).then(function(){location.reload()})\">"
@@ -900,18 +905,44 @@ void handleRoot() {
        T("отразить по горизонтали", "mirror horizontally") + "</label>";
   h += String("<label><input type=checkbox name=flipY value=1") + (cfg.flipY ? " checked" : "") + "> " +
        T("отразить по вертикали", "mirror vertically") + "</label>";
-  h += String(F("</fieldset><fieldset><legend>")) + T("Мониторинг", "Monitoring") + F("</legend><span class=s>ID: <b>") +
-       chipId + "</b><br>" + T("Адрес сервера, куда часы раз в 5 минут сообщают, что работают. Пусто — выключено.",
-                                "Server the clock reports to every 5 minutes. Empty — off.") + F("</span>");
-  h += String(F("<label><input type=text name=monUrl placeholder='https://...' value=\"")) + esc(cfg.monUrl) + F("\"></label>");
-  if (*cfg.monUrl)
-    h += String(F("<span class=s>")) + (monStatus.length() ? monStatus : String(T("ещё не отправлялся", "not sent yet"))) +
-         (*cfg.monKey ? T(", ключ получен", ", key received") : T(", ключа ещё нет", ", no key yet")) + F("</span>");
   h += String("</fieldset><button type=submit>") + T("Сохранить", "Save") + "</button></form>"
        "<script>document.querySelectorAll('input[type=range]').forEach(function(r){"
        "var o=document.getElementById(r.name+'V');r.addEventListener('input',function(){o.textContent=r.value;"
        "fetch('/bright?v='+r.value)})})</script></body></html>";
   server.send(200, "text/html; charset=utf-8", h);
+}
+
+// скрытая страница мониторинга: http://clock.local/mon — ссылки на неё нет
+void handleMon() {
+  String h;
+  h.reserve(2500);
+  pageHead(h);
+  h += String(F("<h2>")) + T("Мониторинг", "Monitoring") + F("</h2>");
+  if (lastMsg.length()) { h += "<div class=msg>" + esc(lastMsg) + "</div>"; lastMsg = ""; }
+  h += String(F("<form method=post action=/mon><fieldset><span class=s>ID: <b>")) + chipId + "</b><br>" +
+       T("Адрес сервера, куда часы раз в 5 минут сообщают, что работают. Пусто — выключено.",
+         "Server the clock reports to every 5 minutes. Empty — off.") + F("</span>");
+  h += String(F("<label><input type=text name=monUrl placeholder='https://...' value=\"")) + esc(cfg.monUrl) + F("\"></label>");
+  if (*cfg.monUrl)
+    h += String(F("<span class=s>")) + (monStatus.length() ? monStatus : String(T("ещё не отправлялся", "not sent yet"))) +
+         (*cfg.monKey ? T(", ключ получен", ", key received") : T(", ключа ещё нет", ", no key yet")) + F("</span>");
+  h += String(F("</fieldset><button type=submit>")) + T("Сохранить", "Save") + F("</button></form><p><a href=/ style='color:#9ab'>") +
+       T("← к настройкам", "← back to settings") + F("</a></p></body></html>");
+  server.send(200, "text/html; charset=utf-8", h);
+}
+
+void handleMonSave() {
+  String mu = server.arg("monUrl");
+  mu.trim();
+  if (mu != cfg.monUrl) {
+    strlcpy(cfg.monUrl, mu.c_str(), sizeof(cfg.monUrl));
+    monStatus = "";
+    pingDue = true;
+    saveConfig();
+  }
+  lastMsg = T("Сохранено", "Saved");
+  server.sendHeader("Location", "/mon");
+  server.send(303);
 }
 
 void handleLang() {
@@ -943,15 +974,7 @@ void handleSave() {
   cfg.icons = server.hasArg("icons");
   cfg.anim = constrain(server.arg("anim").toInt(), 0, 3);
   previewUntil = 0;
-  if (server.hasArg("monUrl")) {
-    String mu = server.arg("monUrl");
-    mu.trim();
-    if (mu != cfg.monUrl) {
-      strlcpy(cfg.monUrl, mu.c_str(), sizeof(cfg.monUrl));
-      monStatus = "";
-      pingDue = true;
-    }
-  }
+
 
   String city = server.arg("city");
   city.trim();
@@ -1062,6 +1085,8 @@ void setup() {
   server.on("/ota", HTTP_POST, handleOta);
   server.on("/bright", HTTP_GET, handleBright);
   server.on("/lang", HTTP_POST, handleLang);
+  server.on("/mon", HTTP_GET, handleMon);
+  server.on("/mon", HTTP_POST, handleMonSave);
   server.begin();
   Serial.printf("[clock] settings: http://%s.local/ or http://%s/\n", HOSTNAME, WiFi.localIP().toString().c_str());
 }
