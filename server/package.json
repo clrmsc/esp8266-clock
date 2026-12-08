@@ -1,0 +1,7 @@
+{
+  "name": "clock-monitor",
+  "version": "1.0.0",
+  "description": "Мониторинг часов esp8266-clock: кто онлайн",
+  "private": true,
+  "scripts": { "start": "node server.js" }
+}

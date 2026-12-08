@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Часы</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 16px; background: #111; color: #ddd; font: 15px/1.4 -apple-system, system-ui, sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #888; font-size: 13px; margin-bottom: 16px; }
+  .list { display: grid; gap: 10px; max-width: 760px; }
+  .card { background: #1c1c1c; border: 1px solid #2a2a2a; border-radius: 10px; padding: 12px 14px; }
+  .card.off { opacity: .75; }
+  .top { display: flex; align-items: center; gap: 10px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .on .dot { background: #3c3; box-shadow: 0 0 6px #3c3; }
+  .off .dot { background: #d33; }
+  .name { font-weight: 600; font-size: 16px; }
+  .name.new { color: #e8b84a; }
+  .id { color: #777; font-family: ui-monospace, monospace; font-size: 13px; }
+  .seen { margin-left: auto; color: #aaa; font-size: 13px; white-space: nowrap; }
+  .info { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 6px; font-size: 13px; color: #999; }
+  .info b { color: #ccc; font-weight: 500; }
+  .old { color: #e8b84a !important; }
+  .warn { margin-top: 6px; font-size: 13px; color: #e8b84a; }
+  .acts { margin-top: 8px; display: flex; gap: 8px; }
+  button { background: #2a2a2a; color: #ccc; border: 1px solid #3a3a3a; border-radius: 6px; padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+  button:hover { background: #333; }
+  .empty { color: #888; }
+</style>
+</head>
+<body>
+<h1>Часы</h1>
+<div class="sub" id="sub">загрузка…</div>
+<div class="list" id="list"></div>
+
+<script>
+let latest = '';
+fetch('https://api.github.com/repos/clrmsc/esp8266-clock/releases/latest')
+  .then(r => r.json()).then(j => { latest = j.tag_name || ''; load(); }).catch(() => {});
+
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function ago(ms) {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return 'только что';
+  const m = Math.round(s / 60);
+  if (m < 60) return m + ' мин назад';
+  const h = Math.round(m / 60);
+  if (h < 48) return h + ' ч назад';
+  return Math.round(h / 24) + ' дн назад';
+}
+
+function dur(sec) {
+  if (sec == null) return '—';
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+  return d ? d + ' дн ' + h + ' ч' : h ? h + ' ч ' + m + ' мин' : m + ' мин';
+}
+
+function wifi(rssi) {
+  if (rssi == null) return '—';
+  const q = rssi > -60 ? 'отлично' : rssi > -70 ? 'хорошо' : rssi > -80 ? 'слабо' : 'очень слабо';
+  return rssi + ' dBm, ' + q;
+}
+
+async function act(id, body, confirmText) {
+  if (confirmText && !confirm(confirmText)) return;
+  await fetch(location.origin + '/api/clocks/' + id, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  load();
+}
+
+let names = {};
+function rename(id) {
+  const n = prompt('Имя часов (например, «Мама»):', names[id] || '');
+  if (n !== null) act(id, { name: n });
+}
+
+async function load() {
+  const r = await fetch(location.origin + '/api/clocks');
+  if (!r.ok) return;
+  const { now, clocks } = await r.json();
+  names = Object.fromEntries(clocks.map(c => [c.id, c.name]));
+  const on = clocks.filter(c => c.online).length;
+  document.getElementById('sub').textContent =
+    `онлайн ${on} из ${clocks.length}` + (latest ? ` · последняя прошивка ${latest}` : '');
+  document.getElementById('list').innerHTML = clocks.length ? clocks.map(c => {
+    const oldVer = latest && c.ver && c.ver !== latest && c.ver !== 'dev';
+    const rejected = c.rejected && c.rejected > c.lastSeen;
+    return `<div class="card ${c.online ? 'on' : 'off'}">
+      <div class="top"><span class="dot"></span>
+        <span class="name ${c.name ? '' : 'new'}">${esc(c.name || 'новые часы')}</span>
+        <span class="id">${c.id}</span>
+        <span class="seen">${c.lastSeen ? ago(now - c.lastSeen) : 'не выходили на связь'}</span></div>
+      <div class="info">
+        <span>прошивка <b class="${oldVer ? 'old' : ''}">${esc(c.ver || '—')}</b></span>
+        <span>работают <b>${dur(c.up)}</b></span>
+        <span>Wi-Fi <b>${wifi(c.rssi)}</b></span>
+        <span>память <b>${c.heap != null ? Math.round(c.heap / 1024) + ' КБ' : '—'}</b></span>
+        <span>город <b>${esc(c.city || '—')}</b></span>
+        <span>IP <b>${esc(c.ip || '—')}</b></span>
+      </div>
+      ${rejected ? `<div class="warn">Часы присылают неверный ключ (${ago(now - c.rejected)}). Если их перепрошивали — нажмите «Новый ключ».</div>` : ''}
+      ${c.resetKey ? `<div class="warn">Новый ключ будет выдан при следующем сигнале.</div>` : ''}
+      <div class="acts">
+        <button onclick='rename("${c.id}")'>Переименовать</button>
+        <button onclick='act("${c.id}", {resetKey:true}, "Разрешить часам получить новый ключ? Используйте, если их перепрошивали.")'>Новый ключ</button>
+        <button onclick='act("${c.id}", {delete:true}, "Удалить часы из списка? Если они ещё работают, при следующем сигнале появятся снова.")'>Удалить</button>
+      </div>
+    </div>`;
+  }).join('') : '<div class="empty">Пока ни одни часы не выходили на связь. Впишите адрес этого сервера в настройках часов, раздел «Мониторинг».</div>';
+}
+
+load();
+setInterval(load, 30000);
+</script>
+</body>
+</html>
