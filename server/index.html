@@ -98,7 +98,6 @@ async function load() {
         <span>Wi-Fi <b>${wifi(c.rssi)}</b></span>
         <span>память <b>${c.heap != null ? Math.round(c.heap / 1024) + ' КБ' : '—'}</b></span>
         <span>город <b>${esc(c.city || '—')}</b></span>
-        <span>IP <b>${esc(c.ip || '—')}</b></span>
       </div>
       ${rejected ? `<div class="warn">Часы присылают неверный ключ (${ago(now - c.rejected)}). Если их перепрошивали — нажмите «Новый ключ».</div>` : ''}
       ${c.resetKey ? `<div class="warn">Новый ключ будет выдан при следующем сигнале.</div>` : ''}

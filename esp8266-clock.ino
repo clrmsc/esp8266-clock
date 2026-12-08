@@ -934,6 +934,7 @@ void handleMon() {
 void handleMonSave() {
   String mu = server.arg("monUrl");
   mu.trim();
+  if (mu.length() && mu.indexOf("://") < 0) mu = String(F("https://")) + mu;   // адрес без схемы — считаем HTTPS
   if (mu != cfg.monUrl) {
     strlcpy(cfg.monUrl, mu.c_str(), sizeof(cfg.monUrl));
     monStatus = "";
